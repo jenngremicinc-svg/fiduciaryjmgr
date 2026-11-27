@@ -1,0 +1,6 @@
+{
+  "name": "The Fiduciary Core",
+  "description": "Comprehensive fiduciary trust creation engine, statutory compliance validator (UTC/UPIA/RAP), UFIPA principal & income accounting ledger, and automated document compiler.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,235 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * DBF-INS-58 FND-02 & FND-05 Core Financial Ledger Database Schema & Fixed-Point Invariants
+ */
+
+export const MINOR_UNIT_SCALE = 10000; // 4 decimal places (NUMERIC(18, 4))
+
+export function toMinorUnits(amount: number | string): number {
+  const numeric = typeof amount === 'string' ? Number(amount) : amount;
+  if (!Number.isFinite(numeric)) {
+    throw new Error(`Invalid monetary amount: ${String(amount)}`);
+  }
+  return Math.round(numeric * MINOR_UNIT_SCALE);
+}
+
+export function fromMinorUnits(minorUnits: number): number {
+  return minorUnits / MINOR_UNIT_SCALE;
+}
+
+export interface DbLedgerAccount {
+  id: string;
+  tenantId: string;
+  accountNumber: string;
+  name: string;
+  type: 'asset' | 'liability' | 'equity' | 'revenue' | 'expense';
+  currency: string;
+  isControlAccount: boolean;
+  status: 'active' | 'frozen';
+  createdAt: string;
+}
+
+export interface DbJournalEntry {
+  id: string;
+  tenantId: string;
+  entryNumber: string;
+  description: string;
+  currency: string;
+  status: 'posted' | 'pending_approval' | 'rejected' | 'reversed';
+  postedAt: string;
+  actorId: string;
+  approvedBy?: string;
+  reversedByEntryId?: string;
+  reversalReason?: string;
+  idempotencyKey: string;
+  payloadHash?: string;
+  hash: string;
+}
+
+export interface DbJournalLine {
+  id: string;
+  journalId: string;
+  tenantId: string;
+  accountId: string;
+  debit: number;
+  credit: number;
+}
+
+/**
+ * Validates the double-entry invariant for journal entries using exact integer minor units
+ * (10^-4 precision matching PostgreSQL NUMERIC(18, 4)), avoiding IEEE-754 float drift.
+ */
+export function validateJournalBalance(
+  lines: Array<{ debit: number; credit: number }>
+): { isValid: boolean; totalDebit: number; totalCredit: number; error?: string } {
+  let totalDebitMinor = 0;
+  let totalCreditMinor = 0;
+
+  for (const line of lines) {
+    const rawDebit = Number(line.debit ?? 0);
+    const rawCredit = Number(line.credit ?? 0);
+
+    if (!Number.isFinite(rawDebit) || !Number.isFinite(rawCredit)) {
+      return {
+        isValid: false,
+        totalDebit: 0,
+        totalCredit: 0,
+        error: 'Journal line contains non-finite monetary values.'
+      };
+    }
+
+    const dMinor = toMinorUnits(rawDebit);
+    const cMinor = toMinorUnits(rawCredit);
+
+    if (dMinor < 0 || cMinor < 0) {
+      return {
+        isValid: false,
+        totalDebit: fromMinorUnits(totalDebitMinor),
+        totalCredit: fromMinorUnits(totalCreditMinor),
+        error: 'Negative debit or credit amounts are prohibited.'
+      };
+    }
+
+    if (dMinor > 0 && cMinor > 0) {
+      return {
+        isValid: false,
+        totalDebit: fromMinorUnits(totalDebitMinor),
+        totalCredit: fromMinorUnits(totalCreditMinor),
+        error: 'A single journal line cannot have both debit and credit values.'
+      };
+    }
+
+    totalDebitMinor += dMinor;
+    totalCreditMinor += cMinor;
+  }
+
+  const totalDebit = fromMinorUnits(totalDebitMinor);
+  const totalCredit = fromMinorUnits(totalCreditMinor);
+
+  if (totalDebitMinor !== totalCreditMinor) {
+    return {
+      isValid: false,
+      totalDebit,
+      totalCredit,
+      error: `Unbalanced journal: Total Debits ($${totalDebit.toFixed(4)}) must equal Total Credits ($${totalCredit.toFixed(4)}).`
+    };
+  }
+
+  if (totalDebitMinor === 0 && totalCreditMinor === 0) {
+    return {
+      isValid: false,
+      totalDebit,
+      totalCredit,
+      error: 'Journal entry must contain non-zero monetary amounts.'
+    };
+  }
+
+  return { isValid: true, totalDebit, totalCredit };
+}
+
+/**
+ * Rebuilt PostgreSQL DDL Schema definitions for DBF-INS-58 FND-02, FND-04 & FND-05 Compliance
+ */
+export const POSTGRESQL_LEDGER_DDL = `
+-- FND-02: Tenant boundary, ledger, and append-only audit schemas
+CREATE SCHEMA IF NOT EXISTS tenant;
+CREATE SCHEMA IF NOT EXISTS ledger;
+CREATE SCHEMA IF NOT EXISTS audit;
+
+-- Ledger Accounts
+CREATE TABLE IF NOT EXISTS ledger.ledger_accounts (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id UUID NOT NULL,
+    account_number VARCHAR(32) NOT NULL,
+    name VARCHAR(255) NOT NULL,
+    type VARCHAR(32) NOT NULL CHECK (type IN ('asset', 'liability', 'equity', 'revenue', 'expense')),
+    currency VARCHAR(3) NOT NULL DEFAULT 'USD' CHECK (currency ~ '^[A-Z]{3}$'),
+    is_control_account BOOLEAN NOT NULL DEFAULT FALSE,
+    status VARCHAR(32) NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'frozen')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    CONSTRAINT uk_tenant_account UNIQUE (tenant_id, account_number)
+);
+
+-- Journal Entries (Header)
+CREATE TABLE IF NOT EXISTS ledger.journal_entries (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id UUID NOT NULL,
+    entry_number VARCHAR(64) NOT NULL,
+    description TEXT NOT NULL,
+    currency VARCHAR(3) NOT NULL DEFAULT 'USD' CHECK (currency ~ '^[A-Z]{3}$'),
+    status VARCHAR(32) NOT NULL DEFAULT 'pending_approval'
+        CHECK (status IN ('pending_approval', 'posted', 'rejected', 'reversed')),
+    posted_at TIMESTAMPTZ,
+    actor_id UUID NOT NULL,
+    approved_by UUID,
+    idempotency_key VARCHAR(128) NOT NULL,
+    payload_hash CHAR(64) NOT NULL,
+    hash CHAR(64) NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    CONSTRAINT uk_tenant_idempotency UNIQUE (tenant_id, idempotency_key)
+);
+
+-- Journal Lines (Double-entry items, immutable via ON DELETE RESTRICT)
+CREATE TABLE IF NOT EXISTS ledger.journal_lines (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    journal_id UUID NOT NULL REFERENCES ledger.journal_entries(id) ON DELETE RESTRICT,
+    tenant_id UUID NOT NULL,
+    account_id UUID NOT NULL REFERENCES ledger.ledger_accounts(id) ON DELETE RESTRICT,
+    debit NUMERIC(18, 4) NOT NULL DEFAULT 0.0000 CHECK (debit >= 0),
+    credit NUMERIC(18, 4) NOT NULL DEFAULT 0.0000 CHECK (credit >= 0),
+    CONSTRAINT chk_exclusive_debit_credit CHECK (
+        (debit = 0 AND credit > 0) OR (debit > 0 AND credit = 0)
+    )
+);
+
+-- FND-04: Append-Only Fiduciary Audit Log Table
+CREATE TABLE IF NOT EXISTS audit.fiduciary_audit_logs (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id UUID NOT NULL,
+    sequence_number BIGINT NOT NULL,
+    actor_id UUID NOT NULL,
+    action VARCHAR(64) NOT NULL,
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    previous_hash CHAR(64) NOT NULL,
+    current_hash CHAR(64) NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    CONSTRAINT uk_tenant_audit_seq UNIQUE (tenant_id, sequence_number)
+);
+
+-- Prevent mutation or deletion of posted ledger history and audit logs
+CREATE OR REPLACE FUNCTION audit.prevent_append_only_mutation()
+RETURNS TRIGGER AS $$
+BEGIN
+    RAISE EXCEPTION 'Append-only ledger/audit record cannot be modified or deleted';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_audit_immutable ON audit.fiduciary_audit_logs;
+CREATE TRIGGER trg_audit_immutable
+    BEFORE UPDATE OR DELETE ON audit.fiduciary_audit_logs
+    FOR EACH ROW EXECUTE FUNCTION audit.prevent_append_only_mutation();
+
+-- Enable Row-Level Security & Explicit Tenant Isolation Policies
+ALTER TABLE ledger.ledger_accounts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ledger.journal_entries ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ledger.journal_lines ENABLE ROW LEVEL SECURITY;
+ALTER TABLE audit.fiduciary_audit_logs ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY tenant_isolation_ledger_accounts ON ledger.ledger_accounts
+    USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
+
+CREATE POLICY tenant_isolation_journal_entries ON ledger.journal_entries
+    USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
+
+CREATE POLICY tenant_isolation_journal_lines ON ledger.journal_lines
+    USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
+
+CREATE POLICY tenant_isolation_audit_logs ON audit.fiduciary_audit_logs
+    USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
+`;

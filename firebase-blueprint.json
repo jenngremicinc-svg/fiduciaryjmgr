@@ -1,0 +1,420 @@
+{
+  "entities": {
+    "UserPublicProfile": {
+      "title": "UserPublicProfile",
+      "description": "Publicly scoped non-PII user display profile for an authenticated fiduciary user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "createdAt", "updatedAt"]
+    },
+    "UserPrivateContact": {
+      "title": "UserPrivateContact",
+      "description": "Strictly isolated PII contact record containing user email.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "updatedAt"]
+    },
+    "AccountingPeriod": {
+      "title": "AccountingPeriod",
+      "description": "FND-14 controlled accounting period with close lifecycle states and reopening governance.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "periodCode": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 120
+        },
+        "accountingBasis": {
+          "type": "string",
+          "enum": ["ACCRUAL", "CASH", "MODIFIED_CASH", "FIDUCIARY_UFIPA"]
+        },
+        "startDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "endDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["OPEN", "CLOSING", "CLOSED", "LOCKED", "REOPEN_REQUESTED", "REOPENED", "FINALIZED"]
+        },
+        "reconciliationCompleted": {
+          "type": "boolean"
+        },
+        "unresolvedExceptionsCount": {
+          "type": "number"
+        },
+        "closeInitiatedBy": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "closeApprovedBy": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "reopenJustification": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "reopenRequestedBy": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "reopenApprovedBy": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "reopenCount": {
+          "type": "number"
+        },
+        "snapshotHash": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "periodCode",
+        "name",
+        "accountingBasis",
+        "startDate",
+        "endDate",
+        "status",
+        "reconciliationCompleted",
+        "unresolvedExceptionsCount",
+        "reopenCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PeriodReopenRequest": {
+      "title": "PeriodReopenRequest",
+      "description": "Immutable governance record for requesting and approving accounting period reopening.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "periodId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "requestedBy": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "justification": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 1000
+        },
+        "affectedReports": {
+          "type": "array"
+        },
+        "decision": {
+          "type": "string",
+          "enum": ["PENDING", "APPROVED", "DENIED"]
+        },
+        "reviewedBy": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "periodId",
+        "ownerId",
+        "requestedBy",
+        "justification",
+        "affectedReports",
+        "decision",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LegalHold": {
+      "title": "LegalHold",
+      "description": "FND-15 legal hold directive blocking automated deletion cycles.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "matterTitle": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "caseReference": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64
+        },
+        "trigger": {
+          "type": "string",
+          "enum": ["LITIGATION", "REGULATORY_INQUIRY", "TAX_AUDIT", "BENEFICIARY_DISPUTE", "INTERNAL_INVESTIGATION"]
+        },
+        "custodian": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "issuingAuthority": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "scopes": {
+          "type": "array"
+        },
+        "coveredRecordIds": {
+          "type": "array"
+        },
+        "protectedRecordCount": {
+          "type": "number"
+        },
+        "effectiveAt": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "reviewDate": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["ACTIVE", "PENDING_RELEASE", "RELEASED"]
+        },
+        "preservationDirective": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 1000
+        },
+        "releasedAt": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "releaseAuthorizationRef": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "matterTitle",
+        "caseReference",
+        "trigger",
+        "custodian",
+        "issuingAuthority",
+        "scopes",
+        "coveredRecordIds",
+        "protectedRecordCount",
+        "effectiveAt",
+        "reviewDate",
+        "status",
+        "preservationDirective",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ManifestReview": {
+      "title": "ManifestReview",
+      "description": "File-level remediation and disposition review status for the 103-item Fiduciary Component Manifest.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "filePath": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 240
+        },
+        "disposition": {
+          "type": "string",
+          "enum": ["REUSE", "REVIEW", "REBUILD", "REJECT"]
+        },
+        "priority": {
+          "type": "string",
+          "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
+        },
+        "remediationState": {
+          "type": "string",
+          "enum": ["PENDING", "IN_PROGRESS", "VERIFIED", "QUARANTINED"]
+        },
+        "reviewerNotes": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "filePath",
+        "disposition",
+        "priority",
+        "remediationState",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserPublicProfile" },
+      "description": "Authenticated user display profile scoped strictly to the owning user."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateContact" },
+      "description": "Strictly isolated PII contact record for the user."
+    },
+    "/accountingPeriods/{periodId}": {
+      "schema": { "$ref": "#/entities/AccountingPeriod" },
+      "description": "FND-14 accounting periods owned by an authenticated fiduciary user."
+    },
+    "/accountingPeriods/{periodId}/reopenRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/PeriodReopenRequest" },
+      "description": "Reopening request history tied to an accounting period."
+    },
+    "/legalHolds/{holdId}": {
+      "schema": { "$ref": "#/entities/LegalHold" },
+      "description": "FND-15 legal hold directives owned by an authenticated fiduciary user."
+    },
+    "/manifestReviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/ManifestReview" },
+      "description": "Component manifest triage and remediation status owned by an authenticated fiduciary user."
+    }
+  }
+}

@@ -1,0 +1,481 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Hardened Global Helpers
+    // -------------------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        request.auth.token.email == 'jenngremicinc@gmail.com'
+      );
+    }
+
+    function isValidId(id) {
+      return id is string &&
+        id.size() >= 1 &&
+        id.size() <= 128 &&
+        id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDateStr(d) {
+      return d is string &&
+        d.size() == 10 &&
+        d.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Validation Blueprints (Anti-Update-Gap)
+    // -------------------------------------------------------------------------
+    function isValidUserPublic(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'photoURL', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == userId &&
+        data.displayName is string &&
+        data.displayName.size() >= 1 &&
+        data.displayName.size() <= 120 &&
+        (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivate(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == userId &&
+        data.email is string &&
+        data.email.size() >= 3 &&
+        data.email.size() <= 254 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAccountingPeriod(data, periodId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'periodCode', 'name', 'accountingBasis',
+          'startDate', 'endDate', 'status', 'reconciliationCompleted',
+          'unresolvedExceptionsCount', 'reopenCount', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'periodCode', 'name', 'accountingBasis',
+          'startDate', 'endDate', 'status', 'reconciliationCompleted',
+          'unresolvedExceptionsCount', 'closeInitiatedBy', 'closeApprovedBy',
+          'reopenJustification', 'reopenRequestedBy', 'reopenApprovedBy',
+          'reopenCount', 'snapshotHash', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == periodId &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        data.periodCode is string &&
+        data.periodCode.size() >= 2 &&
+        data.periodCode.size() <= 32 &&
+        data.periodCode.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.name is string &&
+        data.name.size() >= 3 &&
+        data.name.size() <= 120 &&
+        data.accountingBasis in ['ACCRUAL', 'CASH', 'MODIFIED_CASH', 'FIDUCIARY_UFIPA'] &&
+        isValidDateStr(data.startDate) &&
+        isValidDateStr(data.endDate) &&
+        data.status in ['OPEN', 'CLOSING', 'CLOSED', 'LOCKED', 'REOPEN_REQUESTED', 'REOPENED', 'FINALIZED'] &&
+        data.reconciliationCompleted is bool &&
+        data.unresolvedExceptionsCount is number &&
+        data.unresolvedExceptionsCount >= 0 &&
+        data.unresolvedExceptionsCount <= 10000 &&
+        data.reopenCount is number &&
+        data.reopenCount >= 0 &&
+        data.reopenCount <= 100 &&
+        (!('closeInitiatedBy' in data) || (data.closeInitiatedBy is string && data.closeInitiatedBy.size() <= 120)) &&
+        (!('closeApprovedBy' in data) || (data.closeApprovedBy is string && data.closeApprovedBy.size() <= 120)) &&
+        (!('reopenJustification' in data) || (data.reopenJustification is string && data.reopenJustification.size() <= 1000)) &&
+        (!('reopenRequestedBy' in data) || (data.reopenRequestedBy is string && data.reopenRequestedBy.size() <= 120)) &&
+        (!('reopenApprovedBy' in data) || (data.reopenApprovedBy is string && data.reopenApprovedBy.size() <= 120)) &&
+        (!('snapshotHash' in data) || (data.snapshotHash is string && data.snapshotHash.size() <= 128)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidReopenRequest(data, periodId, requestId) {
+      return data.keys().hasAll([
+          'id', 'periodId', 'ownerId', 'requestedBy',
+          'justification', 'affectedReports', 'decision', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'periodId', 'ownerId', 'requestedBy',
+          'justification', 'affectedReports', 'decision', 'reviewedBy',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == requestId &&
+        isValidId(data.periodId) &&
+        data.periodId == periodId &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        data.requestedBy is string &&
+        data.requestedBy.size() >= 2 &&
+        data.requestedBy.size() <= 120 &&
+        data.justification is string &&
+        data.justification.size() >= 10 &&
+        data.justification.size() <= 1000 &&
+        data.affectedReports is list &&
+        data.affectedReports.size() >= 1 &&
+        data.affectedReports.size() <= 10 &&
+        data.affectedReports[0] is string &&
+        data.decision in ['PENDING', 'APPROVED', 'DENIED'] &&
+        (!('reviewedBy' in data) || (data.reviewedBy is string && data.reviewedBy.size() <= 120)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLegalHold(data, holdId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'matterTitle', 'caseReference', 'trigger',
+          'custodian', 'issuingAuthority', 'scopes', 'coveredRecordIds',
+          'protectedRecordCount', 'effectiveAt', 'reviewDate', 'status',
+          'preservationDirective', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'matterTitle', 'caseReference', 'trigger',
+          'custodian', 'issuingAuthority', 'scopes', 'coveredRecordIds',
+          'protectedRecordCount', 'effectiveAt', 'reviewDate', 'status',
+          'preservationDirective', 'releasedAt', 'releaseAuthorizationRef',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == holdId &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        data.matterTitle is string &&
+        data.matterTitle.size() >= 3 &&
+        data.matterTitle.size() <= 160 &&
+        data.caseReference is string &&
+        data.caseReference.size() >= 2 &&
+        data.caseReference.size() <= 64 &&
+        data.trigger in ['LITIGATION', 'REGULATORY_INQUIRY', 'TAX_AUDIT', 'BENEFICIARY_DISPUTE', 'INTERNAL_INVESTIGATION'] &&
+        data.custodian is string &&
+        data.custodian.size() >= 2 &&
+        data.custodian.size() <= 120 &&
+        data.issuingAuthority is string &&
+        data.issuingAuthority.size() >= 2 &&
+        data.issuingAuthority.size() <= 120 &&
+        data.scopes is list &&
+        data.scopes.size() >= 1 &&
+        data.scopes.size() <= 10 &&
+        data.scopes[0] is string &&
+        data.coveredRecordIds is list &&
+        data.coveredRecordIds.size() >= 1 &&
+        data.coveredRecordIds.size() <= 20 &&
+        data.coveredRecordIds[0] is string &&
+        data.protectedRecordCount is number &&
+        data.protectedRecordCount >= 0 &&
+        data.protectedRecordCount <= 1000000 &&
+        isValidDateStr(data.effectiveAt) &&
+        isValidDateStr(data.reviewDate) &&
+        data.status in ['ACTIVE', 'PENDING_RELEASE', 'RELEASED'] &&
+        data.preservationDirective is string &&
+        data.preservationDirective.size() >= 5 &&
+        data.preservationDirective.size() <= 1000 &&
+        (!('releasedAt' in data) || (data.releasedAt is string && data.releasedAt.size() <= 32)) &&
+        (!('releaseAuthorizationRef' in data) || (data.releaseAuthorizationRef is string && data.releaseAuthorizationRef.size() <= 128)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidManifestReview(data, reviewId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'filePath', 'disposition', 'priority',
+          'remediationState', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'filePath', 'disposition', 'priority',
+          'remediationState', 'reviewerNotes', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == reviewId &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        data.filePath is string &&
+        data.filePath.size() >= 2 &&
+        data.filePath.size() <= 240 &&
+        data.disposition in ['REUSE', 'REVIEW', 'REBUILD', 'REJECT'] &&
+        data.priority in ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'] &&
+        data.remediationState in ['PENDING', 'IN_PROGRESS', 'VERIFIED', 'QUARANTINED'] &&
+        (!('reviewerNotes' in data) || (data.reviewerNotes is string && data.reviewerNotes.size() <= 500)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection Rules
+    // -------------------------------------------------------------------------
+
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list, create, update, delete: if false;
+    }
+
+    match /test/{docId} {
+      allow get: if isValidId(docId) && docId == 'connection' && isSignedIn();
+      allow list, create, update, delete: if false;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if false;
+      allow create: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserPublic(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserPublic(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt']);
+      allow delete: if false;
+
+      match /private/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
+        allow list: if false;
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(docId) &&
+          isOwner(userId) &&
+          docId == 'contact' &&
+          isValidUserPrivate(incoming(), userId) &&
+          incoming().updatedAt == request.time;
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(docId) &&
+          isOwner(userId) &&
+          docId == 'contact' &&
+          isValidUserPrivate(incoming(), userId) &&
+          incoming().uid == existing().uid &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']);
+        allow delete: if false;
+      }
+    }
+
+    // FND-14 Accounting Periods
+    match /accountingPeriods/{periodId} {
+      allow get: if isValidId(periodId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerifiedUser() &&
+        isValidId(periodId) &&
+        isValidAccountingPeriod(incoming(), periodId) &&
+        incoming().status == 'OPEN' &&
+        incoming().reopenCount == 0 &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(periodId) &&
+        isValidAccountingPeriod(incoming(), periodId) &&
+        (existing().ownerId == request.auth.uid || isAdmin()) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            existing().status != 'FINALIZED' &&
+            (
+              // Action: Update reconciliation/exception readiness while OPEN or REOPENED
+              (
+                existing().status in ['OPEN', 'REOPENED'] &&
+                incoming().status == existing().status &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'reconciliationCompleted', 'unresolvedExceptionsCount', 'updatedAt'
+                ])
+              ) ||
+              // Action: Initiate close (OPEN/REOPENED -> CLOSING)
+              (
+                existing().status in ['OPEN', 'REOPENED'] &&
+                incoming().status == 'CLOSING' &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'closeInitiatedBy', 'updatedAt'
+                ])
+              ) ||
+              // Action: Complete close (CLOSING -> CLOSED) when reconciled with 0 unresolved exceptions
+              (
+                existing().status == 'CLOSING' &&
+                incoming().status == 'CLOSED' &&
+                incoming().reconciliationCompleted == true &&
+                incoming().unresolvedExceptionsCount == 0 &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'closeApprovedBy', 'snapshotHash', 'updatedAt'
+                ])
+              ) ||
+              // Action: Lock or Finalize (CLOSED -> LOCKED, LOCKED -> FINALIZED)
+              (
+                (
+                  (existing().status == 'CLOSED' && incoming().status == 'LOCKED') ||
+                  (existing().status == 'LOCKED' && incoming().status == 'FINALIZED')
+                ) &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'snapshotHash', 'updatedAt'
+                ])
+              ) ||
+              // Action: Request Reopen with documented justification (CLOSED/LOCKED -> REOPEN_REQUESTED)
+              (
+                existing().status in ['CLOSED', 'LOCKED'] &&
+                incoming().status == 'REOPEN_REQUESTED' &&
+                incoming().reopenJustification is string &&
+                incoming().reopenJustification.size() >= 10 &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'reopenJustification', 'reopenRequestedBy', 'updatedAt'
+                ])
+              ) ||
+              // Action: Approve Reopen (REOPEN_REQUESTED -> REOPENED)
+              (
+                existing().status == 'REOPEN_REQUESTED' &&
+                incoming().status == 'REOPENED' &&
+                incoming().reopenCount == existing().reopenCount + 1 &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'reopenApprovedBy', 'reopenCount', 'updatedAt'
+                ])
+              ) ||
+              // Action: Deny Reopen (REOPEN_REQUESTED -> LOCKED)
+              (
+                existing().status == 'REOPEN_REQUESTED' &&
+                incoming().status == 'LOCKED' &&
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'status', 'reopenApprovedBy', 'updatedAt'
+                ])
+              )
+            )
+          )
+        );
+      allow delete: if false;
+
+      match /reopenRequests/{requestId} {
+        allow get: if isValidId(periodId) && isValidId(requestId) && isSignedIn() &&
+          (
+            get(/databases/$(database)/documents/accountingPeriods/$(periodId)).data.ownerId == request.auth.uid ||
+            isAdmin()
+          );
+        allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedUser() &&
+          isValidId(periodId) &&
+          isValidId(requestId) &&
+          isValidReopenRequest(incoming(), periodId, requestId) &&
+          incoming().decision == 'PENDING' &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/accountingPeriods/$(periodId)) &&
+          get(/databases/$(database)/documents/accountingPeriods/$(periodId)).data.ownerId == request.auth.uid;
+        allow update: if isVerifiedUser() &&
+          isValidId(periodId) &&
+          isValidId(requestId) &&
+          isValidReopenRequest(incoming(), periodId, requestId) &&
+          incoming().id == existing().id &&
+          incoming().periodId == existing().periodId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          get(/databases/$(database)/documents/accountingPeriods/$(periodId)).data.ownerId == request.auth.uid &&
+          (
+            isAdmin() ||
+            (
+              existing().decision == 'PENDING' &&
+              incoming().decision in ['APPROVED', 'DENIED'] &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['decision', 'reviewedBy', 'updatedAt'])
+            )
+          );
+        allow delete: if false;
+      }
+    }
+
+    // FND-15 Legal Holds
+    match /legalHolds/{holdId} {
+      allow get: if isValidId(holdId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerifiedUser() &&
+        isValidId(holdId) &&
+        isValidLegalHold(incoming(), holdId) &&
+        incoming().status == 'ACTIVE' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(holdId) &&
+        isValidLegalHold(incoming(), holdId) &&
+        (existing().ownerId == request.auth.uid || isAdmin()) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            existing().status != 'RELEASED' &&
+            incoming().status in ['PENDING_RELEASE', 'RELEASED'] &&
+            (
+              incoming().status != 'RELEASED' ||
+              (incoming().releaseAuthorizationRef is string && incoming().releaseAuthorizationRef.size() >= 3)
+            ) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'releasedAt', 'releaseAuthorizationRef', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if false;
+    }
+
+    // Component Manifest Triage & Remediation Status
+    match /manifestReviews/{reviewId} {
+      allow get: if isValidId(reviewId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerifiedUser() &&
+        isValidId(reviewId) &&
+        isValidManifestReview(incoming(), reviewId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(reviewId) &&
+        isValidManifestReview(incoming(), reviewId) &&
+        (existing().ownerId == request.auth.uid || isAdmin()) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().filePath == existing().filePath &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'remediationState', 'reviewerNotes', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+  }
+}

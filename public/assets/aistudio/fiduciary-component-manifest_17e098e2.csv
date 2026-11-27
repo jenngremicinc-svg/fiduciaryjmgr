@@ -1,0 +1,104 @@
+File,Decision,Priority,Notes
+.env.example,REVIEW,MEDIUM,Project bootstrap/config/UI shell or unclassified file; inspect and adapt.
+.gitignore,REVIEW,MEDIUM,Project bootstrap/config/UI shell or unclassified file; inspect and adapt.
+README.md,REVIEW,MEDIUM,Project bootstrap/config/UI shell or unclassified file; inspect and adapt.
+docs/BANK_INTEGRATION_GUIDE.md,REVIEW,MEDIUM,Documentation; verify claims against actual implementation and provider requirements.
+docs/ONBOARDING.md,REVIEW,MEDIUM,Documentation; verify claims against actual implementation and provider requirements.
+docs/SECURITY_BRIEF.md,REVIEW,MEDIUM,Documentation; verify claims against actual implementation and provider requirements.
+index.html,REVIEW,MEDIUM,Project bootstrap/config/UI shell or unclassified file; inspect and adapt.
+package.json,REVIEW,MEDIUM,Project bootstrap/config/UI shell or unclassified file; inspect and adapt.
+scripts/prod-deploy.sh,REJECT,CRITICAL,Deployment script reports success despite commented/inactive deployment commands.
+scripts/register-webhooks.sh,REBUILD,HIGH,Replace simulated registration with real authenticated provider workflow and verification.
+scripts/verify-stack.sh,REJECT,CRITICAL,False-positive verification script; prints success without real checks.
+src/App.tsx,REVIEW,MEDIUM,Project bootstrap/config/UI shell or unclassified file; inspect and adapt.
+src/components/AccountingLedger.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/AiAdvisorModal.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/AllowancesConfigurator.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/AuditLogViewer.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/AuditView.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/CertificationOfTrustView.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/ComplianceView.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/DashboardView.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/DeveloperApiModal.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/DocumentCompilerView.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/EsignWebhookModal.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/FundingModule.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/Header.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/IdentityVelocityModal.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/IntakeInterview.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/IrsSs4Modal.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/KbaModal.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/KeyRotationModal.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/LedgerView.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/Navigation.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/NewTransactionModal.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/PillarPillHeader.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/PlaidLinkModal.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/PortfolioHoldingsManager.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/RelationalSchemaViewer.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/RulesEngineAudit.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/SpecialtyProvisionsModal.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/StripeBillingModal.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/TelemetryMetricsModal.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/TenantModeToggle.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/TenantsView.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/TestRunnerModal.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/VerifyIntegrityModal.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/WorkflowsView.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/controllers/StripeWebhookController.ts,REBUILD,CRITICAL,Hard-coded secret and weak verification concerns; rebuild secure webhook handling.
+src/data/initialData.ts,REUSE,MEDIUM,Seed/reference data; review for synthetic status and provenance.
+src/data/initialHoldingsData.ts,REUSE,MEDIUM,Initial holdings dataset; verify synthetic/reference nature before reuse.
+src/data/mockTestDatasets.ts,REUSE,MEDIUM,Synthetic test data only; verify it remains synthetic.
+src/data/statutoryRules.ts,REVIEW,MEDIUM,Data source or fixture; establish provenance and synthetic/production classification.
+src/index.css,REVIEW,MEDIUM,Project bootstrap/config/UI shell or unclassified file; inspect and adapt.
+src/lambda/RotateEncryptionKeys.ts,REBUILD,HIGH,Does not demonstrate actual vault/key-management rotation.
+src/main.tsx,REVIEW,MEDIUM,Project bootstrap/config/UI shell or unclassified file; inspect and adapt.
+src/metrics/PerformanceMonitor.ts,REVIEW,MEDIUM,Project bootstrap/config/UI shell or unclassified file; inspect and adapt.
+src/middleware/ShardRoutingMiddleware.ts,REVIEW,HIGH,Illustrative hard-coded shard routing; do not use as production routing.
+src/mockData.ts,REUSE,MEDIUM,UI/demo data only; ensure never treated as live financial records.
+src/services/AllowanceEnforcementEngine.ts,REVIEW,HIGH,"Service logic candidate; inspect for mock paths, unsafe data handling and financial/legal assumptions."
+src/services/AlpacaMarketPipeline.ts,REVIEW,HIGH,"Service logic candidate; inspect for mock paths, unsafe data handling and financial/legal assumptions."
+src/services/AlternativeAssetEngine.ts,REVIEW,HIGH,"Service logic candidate; inspect for mock paths, unsafe data handling and financial/legal assumptions."
+src/services/ApexClearingPipeline.ts,REVIEW,HIGH,"Service logic candidate; inspect for mock paths, unsafe data handling and financial/legal assumptions."
+src/services/CorporateActionProcessor.ts,REVIEW,HIGH,"Service logic candidate; inspect for mock paths, unsafe data handling and financial/legal assumptions."
+src/services/EquityTaxEngine.ts,REVIEW,HIGH,"Service logic candidate; inspect for mock paths, unsafe data handling and financial/legal assumptions."
+src/services/MultiPartySignatoryEngine.ts,REVIEW,HIGH,"Service logic candidate; inspect for mock paths, unsafe data handling and financial/legal assumptions."
+src/services/PrudentInvestorEngine.ts,REVIEW,HIGH,"Service logic candidate; inspect for mock paths, unsafe data handling and financial/legal assumptions."
+src/services/TrustTaxReportingEngine.ts,REVIEW,HIGH,"Service logic candidate; inspect for mock paths, unsafe data handling and financial/legal assumptions."
+bun.lock,REVIEW,MEDIUM,Project bootstrap/config/UI shell or unclassified file; inspect and adapt.
+src/db/schema.ts,REBUILD,CRITICAL,Ledger schema defects: malformed currency column; JS float math/tolerance; review FK/RLS/delete controls.
+src/components/BankingReconciliationView.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/services/TaxLotClearingEngine.ts,REVIEW,HIGH,"Service logic candidate; inspect for mock paths, unsafe data handling and financial/legal assumptions."
+src/components/StakeholderRegistry.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/DistributionEligibilityComponent.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/components/PaymentInstructionManager.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/services/accountingEngine.ts,REBUILD,CRITICAL,Financial calculations/posting must be rebuilt with fixed-point/decimal arithmetic and validated posting controls.
+src/components/RiskManagementDashboard.tsx,REUSE,MEDIUM,"UI component candidate; review data binding, authorization assumptions and API integration."
+src/services/digitalSealService.ts,REVIEW,HIGH,"Service logic candidate; inspect for mock paths, unsafe data handling and financial/legal assumptions."
+src/services/documentCompiler.ts,REVIEW,HIGH,"Service logic candidate; inspect for mock paths, unsafe data handling and financial/legal assumptions."
+src/services/docxSynthesisService.ts,REVIEW,HIGH,"Service logic candidate; inspect for mock paths, unsafe data handling and financial/legal assumptions."
+src/services/fiduciaryAuditLogger.ts,REBUILD,CRITICAL,Review identified in-memory audit storage; rebuild persistent append-only evidence.
+src/services/gstTaxValidationEngine.ts,REVIEW,HIGH,"Service logic candidate; inspect for mock paths, unsafe data handling and financial/legal assumptions."
+src/services/irsEinTaxService.ts,REVIEW,HIGH,"Service logic candidate; inspect for mock paths, unsafe data handling and financial/legal assumptions."
+src/services/identityVelocityEngine.ts,REVIEW,HIGH,"Service logic candidate; inspect for mock paths, unsafe data handling and financial/legal assumptions."
+src/services/fiduciaryCryptoEngine.ts,REVIEW,HIGH,"Service logic candidate; inspect for mock paths, unsafe data handling and financial/legal assumptions."
+src/services/ledgerService.ts,REBUILD,CRITICAL,"Rebuild against authoritative PostgreSQL with idempotency, transactionality and immutability."
+src/services/kbaService.ts,REVIEW,HIGH,"Service logic candidate; inspect for mock paths, unsafe data handling and financial/legal assumptions."
+src/services/rulesEngine.ts,REVIEW,HIGH,"Service logic candidate; inspect for mock paths, unsafe data handling and financial/legal assumptions."
+src/services/schema/bankingSchema.ts,REVIEW,HIGH,"Service logic candidate; inspect for mock paths, unsafe data handling and financial/legal assumptions."
+src/services/schema/ledgerSchema.ts,REVIEW,HIGH,"Service logic candidate; inspect for mock paths, unsafe data handling and financial/legal assumptions."
+src/services/signatureBlockEngine.ts,REVIEW,HIGH,"Service logic candidate; inspect for mock paths, unsafe data handling and financial/legal assumptions."
+src/services/signingWebhookService.ts,REBUILD,CRITICAL,Hard-coded secret/simulated paths reported; secure provider verification and replay/idempotency controls required.
+src/templates/BlendedFamilyProvisions.ts,REVIEW,MEDIUM,Document template/provision candidate; legal/source validation and controlled versioning required.
+src/templates/CharitableProvisions.ts,REVIEW,MEDIUM,Document template/provision candidate; legal/source validation and controlled versioning required.
+src/services/trustValidationEngine.ts,REVIEW,HIGH,"Service logic candidate; inspect for mock paths, unsafe data handling and financial/legal assumptions."
+src/templates/CorporateProvisions.ts,REVIEW,MEDIUM,Document template/provision candidate; legal/source validation and controlled versioning required.
+src/templates/MaritalProvisions.ts,REVIEW,MEDIUM,Document template/provision candidate; legal/source validation and controlled versioning required.
+src/types/trust.ts,REVIEW,MEDIUM,Type definitions; adapt to verified domain/API contracts.
+src/templates/RealEstateProvisions.ts,REVIEW,MEDIUM,Document template/provision candidate; legal/source validation and controlled versioning required.
+src/types.ts,REVIEW,MEDIUM,Project bootstrap/config/UI shell or unclassified file; inspect and adapt.
+src/templates/specialtyProvisions.ts,REVIEW,MEDIUM,Document template/provision candidate; legal/source validation and controlled versioning required.
+tests/performance_tax.test.ts,REUSE,MEDIUM,"Test candidate; validate coverage, assertions and fixtures."
+tsconfig.json,REVIEW,MEDIUM,Project bootstrap/config/UI shell or unclassified file; inspect and adapt.
+tests/specialty_templates.test.ts,REUSE,MEDIUM,"Test candidate; validate coverage, assertions and fixtures."
+vite.config.ts,REVIEW,MEDIUM,Project bootstrap/config/UI shell or unclassified file; inspect and adapt.
