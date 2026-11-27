@@ -315,24 +315,58 @@ export const fiduciaryAuditLogsRelations = relations(fiduciaryAuditLogs, ({ one 
 // ---------------------------------------------------------------------------
 
 export const MINOR_UNIT_SCALE = 10000; // 4 decimal places (NUMERIC(18, 4))
-export const MAX_SAFE_MONETARY_AMOUNT = 900_000_000_000; // $900B boundary (fits safely in 53-bit integer minor units)
+export const MAX_SAFE_MONETARY_AMOUNT = 900_000_000_000; // $900B boundary
+
+const MONETARY_SCALE_N = 4n;
+const UNITS_PER_AMOUNT = 10n ** MONETARY_SCALE_N;
+const MAX_ABSOLUTE_MINOR_UNITS = 9_000_000_000_000_000_000n;
+
+export function toMinorUnitsExact(amount: string | number): bigint {
+  if (typeof amount === 'number') {
+    if (!Number.isFinite(amount)) {
+      throw new Error(`Invalid monetary amount: ${amount}`);
+    }
+    amount = amount.toFixed(4);
+  }
+  if (typeof amount !== 'string') {
+    throw new Error('Authoritative monetary input must be a decimal string or finite number.');
+  }
+  const clean = amount.trim();
+  const match = /^(-?)(0|[1-9]\d*)(?:\.(\d+))?$/.exec(clean);
+  if (!match) {
+    throw new Error('Invalid decimal monetary format.');
+  }
+  const [, sign, whole, fractional = ''] = match;
+  if (fractional.length > Number(MONETARY_SCALE_N)) {
+    throw new Error('Monetary amount exceeds permitted decimal scale (4).');
+  }
+  const paddedFraction = fractional.padEnd(Number(MONETARY_SCALE_N), '0');
+  const wholeUnits = BigInt(whole) * UNITS_PER_AMOUNT;
+  const fractionalUnits = BigInt(paddedFraction || '0');
+  const absoluteUnits = wholeUnits + fractionalUnits;
+  if (absoluteUnits > MAX_ABSOLUTE_MINOR_UNITS) {
+    throw new Error('Monetary amount exceeds permitted range.');
+  }
+  return sign === '-' ? -absoluteUnits : absoluteUnits;
+}
+
+export function fromMinorUnitsExact(units: bigint): string {
+  const negative = units < 0n;
+  const absolute = negative ? -units : units;
+  const whole = absolute / UNITS_PER_AMOUNT;
+  const fractional = (absolute % UNITS_PER_AMOUNT)
+    .toString()
+    .padStart(Number(MONETARY_SCALE_N), '0');
+  return `${negative ? '-' : ''}${whole}.${fractional}`;
+}
 
 export function toMinorUnits(amount: number | string): number {
-  const numeric = typeof amount === 'string' ? Number(amount) : amount;
-  if (!Number.isFinite(numeric)) {
-    throw new Error(`Invalid monetary amount: ${String(amount)}`);
+  const minorBig = toMinorUnitsExact(amount);
+  const numeric = Number(minorBig);
+  if (!Number.isSafeInteger(numeric)) {
+    throw new Error(`Monetary amount exceeds safe integer minor units boundary: ${String(amount)}`);
   }
-  if (Math.abs(numeric) > MAX_SAFE_MONETARY_AMOUNT) {
-    throw new Error(`Monetary amount exceeds safe precision boundary: ${String(amount)}`);
-  }
-  const scaled = numeric * MINOR_UNIT_SCALE;
-  const rounded = Math.round(scaled);
-  if (Math.abs(scaled - rounded) > 1e-6) {
-    throw new Error(
-      `Monetary amount "${String(amount)}" exceeds 4-decimal-place precision policy.`
-    );
-  }
-  return rounded;
+  return numeric;
 }
 
 export function fromMinorUnits(minorUnits: number): number {

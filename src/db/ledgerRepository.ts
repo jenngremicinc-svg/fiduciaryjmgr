@@ -116,6 +116,46 @@ export function createLedgerRepository(database: LedgerDb = db) {
   const userRepo = createUserRepository(database);
   const auditRepo = createAuditRepository(database);
 
+  async function lockAccountsDeterministically(
+    tx: any,
+    tenantId: string,
+    accountNumbers: string[],
+    currency: string
+  ) {
+    const sorted = [...new Set(accountNumbers)].sort();
+    const registered = [];
+    for (const acctNum of sorted) {
+      const rows = await tx
+        .select()
+        .from(ledgerAccounts)
+        .where(
+          and(
+            eq(ledgerAccounts.tenantId, tenantId),
+            eq(ledgerAccounts.accountNumber, acctNum)
+          )
+        )
+        .for('update')
+        .limit(1);
+
+      if (rows.length === 0) {
+        throw new LedgerValidationError(`Account "${acctNum}" does not exist in tenant.`);
+      }
+      const acct = rows[0];
+      if (acct.status === 'frozen') {
+        throw new LedgerValidationError(
+          `Account "${acct.accountNumber}" is frozen and cannot accept postings.`
+        );
+      }
+      if (acct.currency !== currency) {
+        throw new LedgerValidationError(
+          `Currency mismatch: Account "${acct.accountNumber}" is configured for ${acct.currency}, but entry currency is ${currency}.`
+        );
+      }
+      registered.push(acct);
+    }
+    return registered;
+  }
+
   /**
    * Persists audit evidence for rejected or failed ledger operations in a standalone
    * transaction so audit history survives financial transaction rollbacks.
@@ -407,22 +447,7 @@ export function createLedgerRepository(database: LedgerDb = db) {
           return { entry: existingByKey[0], idempotentReplay: true };
         }
 
-        const registeredAccounts = await tx
-          .select()
-          .from(ledgerAccounts)
-          .where(
-            and(
-              eq(ledgerAccounts.tenantId, tenantId),
-              inArray(ledgerAccounts.accountNumber, uniqueAccountNumbers)
-            )
-          );
-
-        const frozenAccount = registeredAccounts.find(a => a.status === 'frozen');
-        if (frozenAccount) {
-          throw new LedgerValidationError(
-            `Account "${frozenAccount.accountNumber}" is frozen and cannot accept postings.`
-          );
-        }
+        await lockAccountsDeterministically(tx, tenantId, uniqueAccountNumbers, currency);
 
         const createdAtIso = new Date().toISOString();
         const entryHash = await sha256Hex(
@@ -582,21 +607,7 @@ export function createLedgerRepository(database: LedgerDb = db) {
 
         const accountNumbers = Array.from(new Set(lines.map(l => l.accountNumber)));
         if (accountNumbers.length > 0) {
-          const registeredAccounts = await tx
-            .select()
-            .from(ledgerAccounts)
-            .where(
-              and(
-                eq(ledgerAccounts.tenantId, tenantId),
-                inArray(ledgerAccounts.accountNumber, accountNumbers)
-              )
-            );
-          const frozen = registeredAccounts.find(a => a.status === 'frozen');
-          if (frozen) {
-            throw new LedgerValidationError(
-              `Cannot post entry: account "${frozen.accountNumber}" is frozen.`
-            );
-          }
+          await lockAccountsDeterministically(tx, tenantId, accountNumbers, existing.currency);
         }
 
         const balanceCheck = validateJournalBalance(
