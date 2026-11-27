@@ -12,8 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import { createServerApp } from '../server.ts';
-import { hasAllowedFiduciaryRole } from '../src/middleware/auth.ts';
-import { resolveDefaultRoleForEmail } from '../src/db/users.ts';
+import { hasAllowedFiduciaryRole, isVerifiedAdminClaim } from '../src/middleware/auth.ts';
 import { StripeWebhookController } from '../src/controllers/StripeWebhookController.ts';
 import { SigningWebhookService } from '../src/services/signingWebhookService.ts';
 import { IdentityVelocityEngine } from '../src/services/identityVelocityEngine.ts';
@@ -71,9 +70,15 @@ test('P0 HTTP AuthN/AuthZ: protected endpoints fail closed without verified Fire
 
     const protectedRoutes = [
       ['GET', '/api/me'],
+      ['POST', '/api/auth/bootstrap-admin'],
+      ['POST', '/api/auth/roles'],
+      ['GET', '/api/auth/roles/audit'],
       ['GET', '/api/retention-registry'],
       ['POST', '/api/retention-registry'],
+      ['GET', '/api/ledger/accounts'],
+      ['POST', '/api/ledger/accounts'],
       ['GET', '/api/ledger/entries'],
+      ['GET', '/api/ledger/entries/1'],
       ['POST', '/api/ledger/entries'],
       ['POST', '/api/ledger/entries/1/approve'],
       ['POST', '/api/ledger/entries/1/reverse'],
@@ -93,10 +98,49 @@ test('P0 HTTP AuthN/AuthZ: protected endpoints fail closed without verified Fire
   }, unverifiedVerifier);
 });
 
-test('P0 RBAC: server-side role resolution and capability checks isolate read-only vs approver vs admin', () => {
-  assert.equal(resolveDefaultRoleForEmail('jenngremicinc@gmail.com'), 'FIDUCIARY_ADMIN');
-  assert.equal(resolveDefaultRoleForEmail('JENNGREMICINC@GMAIL.COM'), 'FIDUCIARY_ADMIN');
-  assert.equal(resolveDefaultRoleForEmail('counsel@firm.test'), 'FIDUCIARY_OPERATOR');
+test('P0 RBAC: server-side capability checks & verified custom claims reject email-based auto-grants', () => {
+  const usersSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/db/users.ts'),
+    'utf8'
+  );
+  assert.equal(
+    usersSource.includes('jenngremicinc@gmail.com'),
+    false,
+    'Hardcoded admin email must never exist in server authority code'
+  );
+  assert.equal(
+    usersSource.includes('resolveDefaultRoleForEmail'),
+    false,
+    'Email-based role resolution must be removed'
+  );
+
+  assert.equal(
+    isVerifiedAdminClaim({
+      uid: 'u1',
+      aud: 'test',
+      auth_time: 0,
+      exp: 9999999999,
+      firebase: { identities: {}, sign_in_provider: 'google.com' },
+      iat: 0,
+      iss: 'test',
+      sub: 'u1',
+      admin: true,
+    }),
+    true
+  );
+  assert.equal(
+    isVerifiedAdminClaim({
+      uid: 'u2',
+      aud: 'test',
+      auth_time: 0,
+      exp: 9999999999,
+      firebase: { identities: {}, sign_in_provider: 'google.com' },
+      iat: 0,
+      iss: 'test',
+      sub: 'u2',
+    }),
+    false
+  );
 
   assert.equal(
     hasAllowedFiduciaryRole('AUDITOR_READONLY', ['FIDUCIARY_OPERATOR', 'FIDUCIARY_ADMIN']),
@@ -128,7 +172,6 @@ test('P0 Webhooks: raw-body HMAC verification fails closed when unconfigured/inv
       data: { object: { id: 'cs_http_1', metadata: { trustId: 'trust-http-1' } } },
     });
 
-    // Fail closed when secret is not configured
     const unconfiguredStripe = await fetch(`${baseUrl}/api/webhooks/stripe`, {
       method: 'POST',
       headers: {
@@ -176,7 +219,6 @@ test('P0 Webhooks: raw-body HMAC verification fails closed when unconfigured/inv
     });
     assert.equal(replayStripe.status, 409);
 
-    // E-Signature raw-body route tests
     const esignPayload = {
       envelopeId: 'env-http-99',
       trustId: 'trust-http-1',

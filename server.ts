@@ -2,9 +2,9 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * Full-Stack Express Server with Firebase Auth Verification, Server-Side RBAC,
- * Cloud SQL Transactional Ledger & Audit Repositories, Raw-Body Webhook Verification,
- * and Vite Dev/Prod Asset Serving.
+ * Full-Stack Express Server with Firebase Auth Verification, Server-Controlled
+ * Tenant Membership RBAC, Cloud SQL Transactional Ledger & Audit Repositories,
+ * Raw-Body Webhook Verification, and Vite Dev/Prod Asset Serving.
  */
 
 import 'dotenv/config';
@@ -14,28 +14,28 @@ import { pathToFileURL } from 'url';
 import { createServer as createViteServer } from 'vite';
 import {
   createRequireAuth,
-  hasAllowedFiduciaryRole,
+  isValidFiduciaryRole,
+  isVerifiedAdminClaim,
   type AuthRequest,
   type TokenVerifier,
 } from './src/middleware/auth.ts';
-import { getOrCreateUser } from './src/db/users.ts';
+import { db as defaultDb } from './src/db/index.ts';
 import {
-  getUserRetentionRegistry,
-  upsertRetentionRegistryRecord,
-} from './src/db/retentionRepository.ts';
+  assertValidTenantId,
+  BootstrapError,
+  createAuthorityRepository,
+  RoleManagementError,
+  TenantAuthorizationError,
+} from './src/db/users.ts';
+import { createRetentionRepository } from './src/db/retentionRepository.ts';
 import {
-  approveAndPostLedgerEntryInDb,
+  createLedgerRepository,
   LedgerConflictError,
   LedgerNotFoundError,
   LedgerValidationError,
-  listUserLedgerEntries,
-  reverseLedgerEntryInDb,
-  submitLedgerEntryInDb,
+  type LedgerDb,
 } from './src/db/ledgerRepository.ts';
-import {
-  listUserAuditLogs,
-  verifyUserAuditChain,
-} from './src/db/auditRepository.ts';
+import { createAuditRepository } from './src/db/auditRepository.ts';
 import { StripeWebhookController } from './src/controllers/StripeWebhookController.ts';
 import {
   SigningWebhookService,
@@ -45,12 +45,47 @@ import {
 export interface CreateServerOptions {
   tokenVerifier?: TokenVerifier;
   includeVite?: boolean;
+  db?: LedgerDb;
+  adminBootstrapToken?: string;
+}
+
+class TenantRequestError extends Error {
+  public readonly statusCode = 400;
+  constructor(message: string) {
+    super(message);
+    this.name = 'TenantRequestError';
+  }
+}
+
+function resolveRequestedTenantId(req: AuthRequest): string {
+  const headerTenant = req.header('x-tenant-id')?.trim();
+  const queryTenant =
+    typeof req.query.tenantId === 'string' ? req.query.tenantId.trim() : undefined;
+  const bodyTenant =
+    req.body && typeof req.body === 'object' && typeof req.body.tenantId === 'string'
+      ? req.body.tenantId.trim()
+      : undefined;
+
+  const provided = [headerTenant, queryTenant, bodyTenant].filter(
+    (v): v is string => Boolean(v && v.length > 0)
+  );
+  if (new Set(provided).size > 1) {
+    throw new TenantRequestError('Conflicting tenantId values in request.');
+  }
+
+  const resolved = provided[0] || req.user?.uid || '';
+  return assertValidTenantId(resolved);
 }
 
 export async function createServerApp(
   options: CreateServerOptions = {}
 ): Promise<Express> {
   const app = express();
+  const database = options.db ?? defaultDb;
+  const authority = createAuthorityRepository(database);
+  const retention = createRetentionRepository(database);
+  const ledger = createLedgerRepository(database);
+  const audit = createAuditRepository(database);
   const requireAuth = createRequireAuth(options.tokenVerifier);
   const includeVite = options.includeVite ?? true;
 
@@ -127,14 +162,17 @@ export async function createServerApp(
     res.status(200).json({ status: 'ok' });
   });
 
-  // Authenticated user profile sync in Cloud SQL
+  // -------------------------------------------------------------------------
+  // Identity, Server-Controlled Bootstrap & Tenant Membership RBAC (P0-02/P0-03)
+  // -------------------------------------------------------------------------
+
   app.get('/api/me', requireAuth, async (req: AuthRequest, res) => {
     try {
       const uid = req.user?.uid;
       if (!uid) {
         return res.status(401).json({ error: 'Unauthorized: Missing UID' });
       }
-      const user = await getOrCreateUser(uid, req.user?.email || '');
+      const user = await authority.getOrCreateUser(uid, req.user?.email || '');
       return res.json({
         user: {
           uid: user.uid,
@@ -150,17 +188,153 @@ export async function createServerApp(
     }
   });
 
+  app.post('/api/auth/bootstrap-admin', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user?.uid;
+      if (!uid) {
+        return res.status(401).json({ error: 'Unauthorized: Missing UID' });
+      }
+      const tenantId = resolveRequestedTenantId(req);
+      const bootstrapToken =
+        typeof req.body?.bootstrapToken === 'string' ? req.body.bootstrapToken : '';
+
+      const result = await authority.bootstrapInitialTenantAdmin({
+        uid,
+        email: req.user?.email || '',
+        tenantId,
+        bootstrapToken,
+        ipAddress: req.ip || '127.0.0.1',
+        expectedTokenOverride: options.adminBootstrapToken,
+      });
+
+      return res.status(201).json(result);
+    } catch (error: unknown) {
+      if (error instanceof TenantRequestError) {
+        return res.status(400).json({ error: error.message });
+      }
+      if (error instanceof TenantAuthorizationError) {
+        return res.status(403).json({ error: error.message });
+      }
+      if (error instanceof BootstrapError) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
+      const message =
+        error instanceof Error ? error.message : 'Failed to bootstrap admin';
+      return res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/auth/roles', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user?.uid;
+      if (!uid) {
+        return res.status(401).json({ error: 'Unauthorized: Missing UID' });
+      }
+      const tenantId = resolveRequestedTenantId(req);
+      const { targetUid, targetEmail, role, status, reason } = req.body ?? {};
+
+      if (
+        typeof targetUid !== 'string' ||
+        typeof targetEmail !== 'string' ||
+        !isValidFiduciaryRole(role) ||
+        typeof reason !== 'string'
+      ) {
+        return res.status(400).json({ error: 'Invalid role assignment payload.' });
+      }
+
+      const result = await authority.grantOrUpdateTenantRole({
+        actorUid: uid,
+        actorEmail: req.user?.email || '',
+        actorClaimedAdmin: isVerifiedAdminClaim(req.user),
+        tenantId,
+        targetUid,
+        targetEmail,
+        newRole: role,
+        status: status === 'REVOKED' ? 'REVOKED' : 'ACTIVE',
+        reason,
+        ipAddress: req.ip || '127.0.0.1',
+      });
+
+      return res.status(200).json(result);
+    } catch (error: unknown) {
+      if (error instanceof TenantRequestError) {
+        return res.status(400).json({ error: error.message });
+      }
+      if (error instanceof TenantAuthorizationError) {
+        return res.status(403).json({ error: error.message });
+      }
+      if (error instanceof RoleManagementError) {
+        return res.status(error.statusCode).json({ error: error.message });
+      }
+      const message =
+        error instanceof Error ? error.message : 'Failed to update tenant role';
+      return res.status(500).json({ error: message });
+    }
+  });
+
+  app.get('/api/auth/roles/audit', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user?.uid;
+      if (!uid) {
+        return res.status(401).json({ error: 'Unauthorized: Missing UID' });
+      }
+      const tenantId = resolveRequestedTenantId(req);
+      await authority.authorizeTenantActor({
+        uid,
+        email: req.user?.email || '',
+        tenantId,
+        allowedRoles: ['AUDITOR_READONLY', 'FIDUCIARY_ADMIN'],
+        claimedAdmin: isVerifiedAdminClaim(req.user),
+      });
+
+      const events = await authority.listRoleAuditEvents(tenantId);
+      return res.json({ events });
+    } catch (error: unknown) {
+      if (error instanceof TenantRequestError) {
+        return res.status(400).json({ error: error.message });
+      }
+      if (error instanceof TenantAuthorizationError) {
+        return res.status(403).json({ error: error.message });
+      }
+      const message =
+        error instanceof Error ? error.message : 'Failed to fetch role audit events';
+      return res.status(500).json({ error: message });
+    }
+  });
+
+  // -------------------------------------------------------------------------
   // Authenticated Cloud SQL Retention Registry endpoints
+  // -------------------------------------------------------------------------
+
   app.get('/api/retention-registry', requireAuth, async (req: AuthRequest, res) => {
     try {
       const uid = req.user?.uid;
       if (!uid) {
         return res.status(401).json({ error: 'Unauthorized: Missing UID' });
       }
-      await getOrCreateUser(uid, req.user?.email || '');
-      const records = await getUserRetentionRegistry(uid);
+      const tenantId = resolveRequestedTenantId(req);
+      await authority.authorizeTenantActor({
+        uid,
+        email: req.user?.email || '',
+        tenantId,
+        allowedRoles: [
+          'AUDITOR_READONLY',
+          'FIDUCIARY_OPERATOR',
+          'FIDUCIARY_APPROVER',
+          'FIDUCIARY_ADMIN',
+        ],
+        claimedAdmin: isVerifiedAdminClaim(req.user),
+      });
+
+      const records = await retention.getUserRetentionRegistry(uid);
       return res.json({ records });
     } catch (error: unknown) {
+      if (error instanceof TenantRequestError) {
+        return res.status(400).json({ error: error.message });
+      }
+      if (error instanceof TenantAuthorizationError) {
+        return res.status(403).json({ error: error.message });
+      }
       const message =
         error instanceof Error ? error.message : 'Failed to load retention registry';
       console.error('GET /api/retention-registry error:', error);
@@ -174,11 +348,14 @@ export async function createServerApp(
       if (!uid) {
         return res.status(401).json({ error: 'Unauthorized: Missing UID' });
       }
-
-      const owner = await getOrCreateUser(uid, req.user?.email || '');
-      if (!hasAllowedFiduciaryRole(owner.role, ['FIDUCIARY_OPERATOR', 'FIDUCIARY_ADMIN'])) {
-        return res.status(403).json({ error: 'Forbidden: Insufficient fiduciary role.' });
-      }
+      const tenantId = resolveRequestedTenantId(req);
+      await authority.authorizeTenantActor({
+        uid,
+        email: req.user?.email || '',
+        tenantId,
+        allowedRoles: ['FIDUCIARY_OPERATOR', 'FIDUCIARY_ADMIN'],
+        claimedAdmin: isVerifiedAdminClaim(req.user),
+      });
 
       const {
         documentId,
@@ -202,7 +379,7 @@ export async function createServerApp(
         return res.status(400).json({ error: 'Invalid retention registry payload.' });
       }
 
-      const saved = await upsertRetentionRegistryRecord(uid, req.user?.email || '', {
+      const saved = await retention.upsertRetentionRegistryRecord(uid, req.user?.email || '', {
         documentId: documentId.trim().slice(0, 128),
         title: title.trim().slice(0, 200),
         documentType: documentType.trim().slice(0, 48),
@@ -218,6 +395,12 @@ export async function createServerApp(
 
       return res.status(201).json({ record: saved });
     } catch (error: unknown) {
+      if (error instanceof TenantRequestError) {
+        return res.status(400).json({ error: error.message });
+      }
+      if (error instanceof TenantAuthorizationError) {
+        return res.status(403).json({ error: error.message });
+      }
       const message =
         error instanceof Error ? error.message : 'Failed to save retention record';
       console.error('POST /api/retention-registry error:', error);
@@ -226,8 +409,102 @@ export async function createServerApp(
   });
 
   // -------------------------------------------------------------------------
-  // Authenticated PostgreSQL Ledger & Audit Routes (FND-02, FND-04, FND-05, FND-06)
+  // Authenticated PostgreSQL Ledger & Audit Routes (P0-01, P0-03, P0-04, P0-05)
   // -------------------------------------------------------------------------
+
+  app.get('/api/ledger/accounts', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user?.uid;
+      if (!uid) {
+        return res.status(401).json({ error: 'Unauthorized: Missing UID' });
+      }
+      const tenantId = resolveRequestedTenantId(req);
+      await authority.authorizeTenantActor({
+        uid,
+        email: req.user?.email || '',
+        tenantId,
+        allowedRoles: [
+          'AUDITOR_READONLY',
+          'FIDUCIARY_OPERATOR',
+          'FIDUCIARY_APPROVER',
+          'FIDUCIARY_ADMIN',
+        ],
+        claimedAdmin: isVerifiedAdminClaim(req.user),
+      });
+
+      const accounts = await ledger.listLedgerAccountsInDb(tenantId);
+      return res.json({ accounts });
+    } catch (error: unknown) {
+      if (error instanceof TenantRequestError) {
+        return res.status(400).json({ error: error.message });
+      }
+      if (error instanceof TenantAuthorizationError) {
+        return res.status(403).json({ error: error.message });
+      }
+      const message =
+        error instanceof Error ? error.message : 'Failed to load ledger accounts';
+      return res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/ledger/accounts', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user?.uid;
+      if (!uid) {
+        return res.status(401).json({ error: 'Unauthorized: Missing UID' });
+      }
+      const tenantId = resolveRequestedTenantId(req);
+      await authority.authorizeTenantActor({
+        uid,
+        email: req.user?.email || '',
+        tenantId,
+        allowedRoles: ['FIDUCIARY_OPERATOR', 'FIDUCIARY_ADMIN'],
+        claimedAdmin: isVerifiedAdminClaim(req.user),
+      });
+
+      const { accountNumber, name, type, currency, isControlAccount, status } = req.body ?? {};
+      if (
+        typeof accountNumber !== 'string' ||
+        typeof name !== 'string' ||
+        typeof type !== 'string'
+      ) {
+        return res.status(400).json({ error: 'Invalid ledger account payload.' });
+      }
+
+      const account = await ledger.createLedgerAccountInDb(
+        uid,
+        req.user?.email || '',
+        tenantId,
+        {
+          accountNumber,
+          name,
+          type: type as 'asset' | 'liability' | 'equity' | 'revenue' | 'expense',
+          currency: typeof currency === 'string' ? currency : 'USD',
+          isControlAccount: Boolean(isControlAccount),
+          status: status === 'frozen' ? 'frozen' : 'active',
+        },
+        req.ip || '127.0.0.1'
+      );
+
+      return res.status(201).json({ account });
+    } catch (error: unknown) {
+      if (error instanceof TenantRequestError) {
+        return res.status(400).json({ error: error.message });
+      }
+      if (error instanceof TenantAuthorizationError) {
+        return res.status(403).json({ error: error.message });
+      }
+      if (error instanceof LedgerValidationError) {
+        return res.status(400).json({ error: error.message });
+      }
+      if (error instanceof LedgerConflictError) {
+        return res.status(409).json({ error: error.message });
+      }
+      const message =
+        error instanceof Error ? error.message : 'Failed to create ledger account';
+      return res.status(500).json({ error: message });
+    }
+  });
 
   app.get('/api/ledger/entries', requireAuth, async (req: AuthRequest, res) => {
     try {
@@ -235,12 +512,74 @@ export async function createServerApp(
       if (!uid) {
         return res.status(401).json({ error: 'Unauthorized: Missing UID' });
       }
-      await getOrCreateUser(uid, req.user?.email || '');
-      const entries = await listUserLedgerEntries(uid);
+      const tenantId = resolveRequestedTenantId(req);
+      await authority.authorizeTenantActor({
+        uid,
+        email: req.user?.email || '',
+        tenantId,
+        allowedRoles: [
+          'AUDITOR_READONLY',
+          'FIDUCIARY_OPERATOR',
+          'FIDUCIARY_APPROVER',
+          'FIDUCIARY_ADMIN',
+        ],
+        claimedAdmin: isVerifiedAdminClaim(req.user),
+      });
+
+      const entries = await ledger.listTenantLedgerEntries(tenantId);
       return res.json({ entries });
     } catch (error: unknown) {
+      if (error instanceof TenantRequestError) {
+        return res.status(400).json({ error: error.message });
+      }
+      if (error instanceof TenantAuthorizationError) {
+        return res.status(403).json({ error: error.message });
+      }
       const message =
         error instanceof Error ? error.message : 'Failed to fetch ledger entries';
+      return res.status(500).json({ error: message });
+    }
+  });
+
+  app.get('/api/ledger/entries/:id', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user?.uid;
+      if (!uid) {
+        return res.status(401).json({ error: 'Unauthorized: Missing UID' });
+      }
+      const tenantId = resolveRequestedTenantId(req);
+      await authority.authorizeTenantActor({
+        uid,
+        email: req.user?.email || '',
+        tenantId,
+        allowedRoles: [
+          'AUDITOR_READONLY',
+          'FIDUCIARY_OPERATOR',
+          'FIDUCIARY_APPROVER',
+          'FIDUCIARY_ADMIN',
+        ],
+        claimedAdmin: isVerifiedAdminClaim(req.user),
+      });
+
+      const entryId = Number(req.params.id);
+      if (!Number.isInteger(entryId) || entryId <= 0) {
+        return res.status(400).json({ error: 'Invalid journal entry ID.' });
+      }
+
+      const detail = await ledger.getLedgerEntryWithLinesInDb(tenantId, entryId);
+      return res.json(detail);
+    } catch (error: unknown) {
+      if (error instanceof TenantRequestError) {
+        return res.status(400).json({ error: error.message });
+      }
+      if (error instanceof TenantAuthorizationError) {
+        return res.status(403).json({ error: error.message });
+      }
+      if (error instanceof LedgerNotFoundError) {
+        return res.status(404).json({ error: error.message });
+      }
+      const message =
+        error instanceof Error ? error.message : 'Failed to load journal entry';
       return res.status(500).json({ error: message });
     }
   });
@@ -251,11 +590,14 @@ export async function createServerApp(
       if (!uid) {
         return res.status(401).json({ error: 'Unauthorized: Missing UID' });
       }
-
-      const owner = await getOrCreateUser(uid, req.user?.email || '');
-      if (!hasAllowedFiduciaryRole(owner.role, ['FIDUCIARY_OPERATOR', 'FIDUCIARY_ADMIN'])) {
-        return res.status(403).json({ error: 'Forbidden: Role cannot submit ledger entries.' });
-      }
+      const tenantId = resolveRequestedTenantId(req);
+      await authority.authorizeTenantActor({
+        uid,
+        email: req.user?.email || '',
+        tenantId,
+        allowedRoles: ['FIDUCIARY_OPERATOR', 'FIDUCIARY_ADMIN'],
+        claimedAdmin: isVerifiedAdminClaim(req.user),
+      });
 
       const { entryNumber, description, currency, idempotencyKey, lines } = req.body ?? {};
       if (
@@ -267,9 +609,10 @@ export async function createServerApp(
         return res.status(400).json({ error: 'Invalid journal entry submission payload.' });
       }
 
-      const result = await submitLedgerEntryInDb(
+      const result = await ledger.submitLedgerEntryInDb(
         uid,
         req.user?.email || '',
+        tenantId,
         {
           entryNumber,
           description,
@@ -286,6 +629,12 @@ export async function createServerApp(
 
       return res.status(result.idempotentReplay ? 200 : 201).json(result);
     } catch (error: unknown) {
+      if (error instanceof TenantRequestError) {
+        return res.status(400).json({ error: error.message });
+      }
+      if (error instanceof TenantAuthorizationError) {
+        return res.status(403).json({ error: error.message });
+      }
       if (error instanceof LedgerValidationError) {
         return res.status(400).json({ error: error.message });
       }
@@ -304,24 +653,35 @@ export async function createServerApp(
       if (!uid) {
         return res.status(401).json({ error: 'Unauthorized: Missing UID' });
       }
-      const owner = await getOrCreateUser(uid, req.user?.email || '');
-      if (!hasAllowedFiduciaryRole(owner.role, ['FIDUCIARY_APPROVER', 'FIDUCIARY_ADMIN'])) {
-        return res.status(403).json({ error: 'Forbidden: Role cannot approve ledger entries.' });
-      }
+      const tenantId = resolveRequestedTenantId(req);
+      await authority.authorizeTenantActor({
+        uid,
+        email: req.user?.email || '',
+        tenantId,
+        allowedRoles: ['FIDUCIARY_APPROVER', 'FIDUCIARY_ADMIN'],
+        claimedAdmin: isVerifiedAdminClaim(req.user),
+      });
 
       const entryId = Number(req.params.id);
       if (!Number.isInteger(entryId) || entryId <= 0) {
         return res.status(400).json({ error: 'Invalid journal entry ID.' });
       }
 
-      const posted = await approveAndPostLedgerEntryInDb(
+      const posted = await ledger.approveAndPostLedgerEntryInDb(
         uid,
         req.user?.email || '',
+        tenantId,
         entryId,
         req.ip || '127.0.0.1'
       );
       return res.json({ entry: posted });
     } catch (error: unknown) {
+      if (error instanceof TenantRequestError) {
+        return res.status(400).json({ error: error.message });
+      }
+      if (error instanceof TenantAuthorizationError) {
+        return res.status(403).json({ error: error.message });
+      }
       if (error instanceof LedgerNotFoundError) {
         return res.status(404).json({ error: error.message });
       }
@@ -343,10 +703,14 @@ export async function createServerApp(
       if (!uid) {
         return res.status(401).json({ error: 'Unauthorized: Missing UID' });
       }
-      const owner = await getOrCreateUser(uid, req.user?.email || '');
-      if (!hasAllowedFiduciaryRole(owner.role, ['FIDUCIARY_APPROVER', 'FIDUCIARY_ADMIN'])) {
-        return res.status(403).json({ error: 'Forbidden: Role cannot reverse ledger entries.' });
-      }
+      const tenantId = resolveRequestedTenantId(req);
+      await authority.authorizeTenantActor({
+        uid,
+        email: req.user?.email || '',
+        tenantId,
+        allowedRoles: ['FIDUCIARY_APPROVER', 'FIDUCIARY_ADMIN'],
+        claimedAdmin: isVerifiedAdminClaim(req.user),
+      });
 
       const entryId = Number(req.params.id);
       if (!Number.isInteger(entryId) || entryId <= 0) {
@@ -354,15 +718,22 @@ export async function createServerApp(
       }
 
       const reason = typeof req.body?.reason === 'string' ? req.body.reason : '';
-      const result = await reverseLedgerEntryInDb(
+      const result = await ledger.reverseLedgerEntryInDb(
         uid,
         req.user?.email || '',
+        tenantId,
         entryId,
         reason,
         req.ip || '127.0.0.1'
       );
       return res.json(result);
     } catch (error: unknown) {
+      if (error instanceof TenantRequestError) {
+        return res.status(400).json({ error: error.message });
+      }
+      if (error instanceof TenantAuthorizationError) {
+        return res.status(403).json({ error: error.message });
+      }
       if (error instanceof LedgerNotFoundError) {
         return res.status(404).json({ error: error.message });
       }
@@ -384,10 +755,29 @@ export async function createServerApp(
       if (!uid) {
         return res.status(401).json({ error: 'Unauthorized: Missing UID' });
       }
-      await getOrCreateUser(uid, req.user?.email || '');
-      const logs = await listUserAuditLogs(uid);
+      const tenantId = resolveRequestedTenantId(req);
+      await authority.authorizeTenantActor({
+        uid,
+        email: req.user?.email || '',
+        tenantId,
+        allowedRoles: [
+          'AUDITOR_READONLY',
+          'FIDUCIARY_OPERATOR',
+          'FIDUCIARY_APPROVER',
+          'FIDUCIARY_ADMIN',
+        ],
+        claimedAdmin: isVerifiedAdminClaim(req.user),
+      });
+
+      const logs = await audit.listTenantAuditLogs(tenantId);
       return res.json({ logs });
     } catch (error: unknown) {
+      if (error instanceof TenantRequestError) {
+        return res.status(400).json({ error: error.message });
+      }
+      if (error instanceof TenantAuthorizationError) {
+        return res.status(403).json({ error: error.message });
+      }
       const message = error instanceof Error ? error.message : 'Failed to fetch audit logs';
       return res.status(500).json({ error: message });
     }
@@ -399,10 +789,29 @@ export async function createServerApp(
       if (!uid) {
         return res.status(401).json({ error: 'Unauthorized: Missing UID' });
       }
-      await getOrCreateUser(uid, req.user?.email || '');
-      const verification = await verifyUserAuditChain(uid);
+      const tenantId = resolveRequestedTenantId(req);
+      await authority.authorizeTenantActor({
+        uid,
+        email: req.user?.email || '',
+        tenantId,
+        allowedRoles: [
+          'AUDITOR_READONLY',
+          'FIDUCIARY_OPERATOR',
+          'FIDUCIARY_APPROVER',
+          'FIDUCIARY_ADMIN',
+        ],
+        claimedAdmin: isVerifiedAdminClaim(req.user),
+      });
+
+      const verification = await audit.verifyTenantAuditChain(tenantId);
       return res.json(verification);
     } catch (error: unknown) {
+      if (error instanceof TenantRequestError) {
+        return res.status(400).json({ error: error.message });
+      }
+      if (error instanceof TenantAuthorizationError) {
+        return res.status(403).json({ error: error.message });
+      }
       const message = error instanceof Error ? error.message : 'Failed to verify audit chain';
       return res.status(500).json({ error: message });
     }

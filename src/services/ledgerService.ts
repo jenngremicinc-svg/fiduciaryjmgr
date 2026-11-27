@@ -106,10 +106,29 @@ function assertAuthorized(
   }
 }
 
+/**
+ * @deprecated For authoritative backend financial persistence, use `src/db/ledgerRepository.ts`.
+ * This class is restricted to browser sandbox checks and unit tests; it fails closed if invoked
+ * on a production backend connected to Cloud SQL.
+ */
 export class LedgerService {
   private static journalEntries: Map<string, DbJournalEntry> = new Map();
   private static journalLines: Map<string, DbJournalLine[]> = new Map();
   private static idempotencyIndex: Map<string, { entryId: string; payloadHash: string }> = new Map();
+
+  private static assertSandboxOnly(): void {
+    const isProductionServer =
+      typeof window === 'undefined' &&
+      typeof process !== 'undefined' &&
+      Boolean(process.env?.SQL_HOST) &&
+      process.env?.NODE_ENV !== 'test';
+
+    if (isProductionServer) {
+      throw new LedgerStateError(
+        'In-memory LedgerService is disabled in production server runtime; route financial operations through src/db/ledgerRepository.ts.'
+      );
+    }
+  }
 
   public static resetForTests(): void {
     this.journalEntries.clear();
@@ -132,6 +151,7 @@ export class LedgerService {
     request: CreateJournalEntryRequest,
     actor: FiduciaryActor
   ): Promise<DbJournalEntry> {
+    this.assertSandboxOnly();
     assertAuthorized(actor, ['FIDUCIARY_ADMIN', 'FIDUCIARY_OPERATOR'], request.tenantId);
 
     if (!request.idempotencyKey || request.idempotencyKey.trim().length < 3) {
@@ -214,6 +234,7 @@ export class LedgerService {
     entryId: string,
     approver: FiduciaryActor
   ): Promise<DbJournalEntry> {
+    this.assertSandboxOnly();
     const existing = this.journalEntries.get(entryId);
     if (!existing) {
       throw new LedgerStateError(`Journal entry ${entryId} not found.`);
@@ -255,6 +276,7 @@ export class LedgerService {
     reason: string,
     approver: FiduciaryActor
   ): Promise<DbJournalEntry> {
+    this.assertSandboxOnly();
     const existing = this.journalEntries.get(entryId);
     if (!existing) {
       throw new LedgerStateError(`Journal entry ${entryId} not found.`);
@@ -286,6 +308,7 @@ export class LedgerService {
     reason: string,
     approver: FiduciaryActor
   ): Promise<{ originalEntry: DbJournalEntry; reversingEntry: DbJournalEntry }> {
+    this.assertSandboxOnly();
     const existing = this.journalEntries.get(entryId);
     if (!existing) {
       throw new LedgerStateError(`Journal entry ${entryId} not found.`);
@@ -363,6 +386,7 @@ export class LedgerService {
    * enforces validation, deterministic hashing, and strict idempotency.
    */
   public static postJournalEntry(request: CreateJournalEntryRequest): DbJournalEntry {
+    this.assertSandboxOnly();
     const normalizedLines: DbJournalLine[] = request.lines.map((l, index) => ({
       id: `jl_${index}`,
       journalId: '',

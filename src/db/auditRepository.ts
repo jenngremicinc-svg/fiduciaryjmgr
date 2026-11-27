@@ -2,17 +2,22 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * Cloud SQL Append-Only Fiduciary Audit Repository (FND-04)
- * Persists SHA-256 chained audit records inside PostgreSQL transactions and
- * verifies full chain and payload integrity on read.
+ * Cloud SQL Append-Only Fiduciary Audit Repository (FND-04 / P0-05)
+ * Persists SHA-256 chained audit records inside serialized PostgreSQL transactions
+ * (pg_advisory_xact_lock per trust/tenant) and verifies full sequence continuity
+ * and payload integrity on read. No update or delete mutations are exposed.
  */
 
-import { asc, desc, eq } from 'drizzle-orm';
+import { asc, desc, eq, sql } from 'drizzle-orm';
+import type { PgDatabase, PgQueryResultHKT } from 'drizzle-orm/pg-core';
 import { db } from './index.ts';
-import { fiduciaryAuditLogs, users } from './schema.ts';
-import { getOrCreateUser } from './users.ts';
+import * as schema from './schema.ts';
+import { fiduciaryAuditLogs } from './schema.ts';
 
 export const GENESIS_AUDIT_HASH = '0'.repeat(64);
+
+export type AuditDb = PgDatabase<PgQueryResultHKT, typeof schema>;
+export type AuditExecutor = Pick<AuditDb, 'select' | 'insert' | 'execute'>;
 
 function canonicalize(value: unknown): string {
   if (value === null || typeof value !== 'object') {
@@ -53,8 +58,6 @@ export async function computeAuditBlockHash(params: {
   return sha256Hex(canonicalPayload);
 }
 
-type DbOrTx = Pick<typeof db, 'select' | 'insert'>;
-
 export interface AppendAuditParams {
   userId: number;
   trustId: string;
@@ -66,13 +69,22 @@ export interface AppendAuditParams {
 }
 
 export async function appendAuditRecordWithExecutor(
-  executor: DbOrTx,
+  executor: AuditExecutor,
   params: AppendAuditParams
 ) {
+  if (!params.trustId || params.trustId.trim().length === 0) {
+    throw new Error('Audit append requires a non-empty trustId/tenantId.');
+  }
+
+  // Serialize concurrent appends for the same trust/tenant so sequence numbers
+  // and SHA-256 hash links never race or fork across concurrent transactions.
+  const lockKey = `audit:${params.trustId}`;
+  await executor.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`);
+
   const latestRows = await executor
     .select()
     .from(fiduciaryAuditLogs)
-    .where(eq(fiduciaryAuditLogs.userId, params.userId))
+    .where(eq(fiduciaryAuditLogs.trustId, params.trustId))
     .orderBy(desc(fiduciaryAuditLogs.sequenceNumber))
     .limit(1);
 
@@ -114,107 +126,123 @@ export async function appendAuditRecordWithExecutor(
   return inserted[0];
 }
 
-export async function appendUserAuditLog(
-  uid: string,
-  email: string,
-  params: Omit<AppendAuditParams, 'userId'>
-) {
-  try {
-    const owner = await getOrCreateUser(uid, email);
-    return await db.transaction(async tx =>
-      appendAuditRecordWithExecutor(tx, {
-        ...params,
-        userId: owner.id,
-      })
-    );
-  } catch (error) {
-    console.error('Database audit log insert failed:', error);
-    throw new Error('Failed to append audit record.', { cause: error });
-  }
-}
-
-export async function listUserAuditLogs(uid: string) {
-  try {
-    return await db
-      .select({
-        id: fiduciaryAuditLogs.id,
-        trustId: fiduciaryAuditLogs.trustId,
-        sequenceNumber: fiduciaryAuditLogs.sequenceNumber,
-        actorId: fiduciaryAuditLogs.actorId,
-        actorName: fiduciaryAuditLogs.actorName,
-        action: fiduciaryAuditLogs.action,
-        ipAddress: fiduciaryAuditLogs.ipAddress,
-        metadataJson: fiduciaryAuditLogs.metadataJson,
-        previousHash: fiduciaryAuditLogs.previousHash,
-        currentHash: fiduciaryAuditLogs.currentHash,
-        createdAt: fiduciaryAuditLogs.createdAt,
-      })
-      .from(fiduciaryAuditLogs)
-      .innerJoin(users, eq(fiduciaryAuditLogs.userId, users.id))
-      .where(eq(users.uid, uid))
-      .orderBy(asc(fiduciaryAuditLogs.sequenceNumber));
-  } catch (error) {
-    console.error('Database audit log query failed:', error);
-    throw new Error('Failed to retrieve audit logs.', { cause: error });
-  }
-}
-
-export async function verifyUserAuditChain(uid: string): Promise<{
-  isValid: boolean;
-  checkedCount: number;
-  brokenAtSequence?: number;
-  reason?: string;
-}> {
-  const rows = await listUserAuditLogs(uid);
-  let expectedPrevious = GENESIS_AUDIT_HASH;
-
-  for (const row of rows) {
-    if (row.previousHash !== expectedPrevious) {
-      return {
-        isValid: false,
-        checkedCount: rows.length,
-        brokenAtSequence: row.sequenceNumber,
-        reason: 'Audit chain link mismatch detected.',
-      };
-    }
-
-    let parsedMeta: Record<string, unknown> = {};
+export function createAuditRepository(database: AuditDb = db) {
+  async function appendTenantAuditLog(params: AppendAuditParams) {
     try {
-      parsedMeta = JSON.parse(row.metadataJson) as Record<string, unknown>;
-    } catch {
-      return {
-        isValid: false,
-        checkedCount: rows.length,
-        brokenAtSequence: row.sequenceNumber,
-        reason: 'Corrupted metadata payload in audit record.',
-      };
+      return await database.transaction(async tx =>
+        appendAuditRecordWithExecutor(tx, params)
+      );
+    } catch (error) {
+      console.error('Database audit log insert failed:', error);
+      throw new Error('Failed to append audit record.', { cause: error });
     }
-
-    const createdAtIso =
-      typeof parsedMeta._eventTimestamp === 'string'
-        ? parsedMeta._eventTimestamp
-        : row.createdAt?.toISOString() || '';
-
-    const recomputed = await computeAuditBlockHash({
-      trustId: row.trustId,
-      actorId: row.actorId,
-      action: row.action,
-      metadata: parsedMeta,
-      previousHash: row.previousHash,
-      createdAtIso,
-    });
-
-    if (recomputed !== row.currentHash) {
-      return {
-        isValid: false,
-        checkedCount: rows.length,
-        brokenAtSequence: row.sequenceNumber,
-        reason: 'SHA-256 content digest mismatch detected.',
-      };
-    }
-
-    expectedPrevious = row.currentHash;
   }
 
-  return { isValid: true, checkedCount: rows.length };
+  async function listTenantAuditLogs(tenantId: string) {
+    try {
+      return await database
+        .select({
+          id: fiduciaryAuditLogs.id,
+          trustId: fiduciaryAuditLogs.trustId,
+          sequenceNumber: fiduciaryAuditLogs.sequenceNumber,
+          actorId: fiduciaryAuditLogs.actorId,
+          actorName: fiduciaryAuditLogs.actorName,
+          action: fiduciaryAuditLogs.action,
+          ipAddress: fiduciaryAuditLogs.ipAddress,
+          metadataJson: fiduciaryAuditLogs.metadataJson,
+          previousHash: fiduciaryAuditLogs.previousHash,
+          currentHash: fiduciaryAuditLogs.currentHash,
+          createdAt: fiduciaryAuditLogs.createdAt,
+        })
+        .from(fiduciaryAuditLogs)
+        .where(eq(fiduciaryAuditLogs.trustId, tenantId))
+        .orderBy(asc(fiduciaryAuditLogs.sequenceNumber));
+    } catch (error) {
+      console.error('Database audit log query failed:', error);
+      throw new Error('Failed to retrieve audit logs.', { cause: error });
+    }
+  }
+
+  async function verifyTenantAuditChain(tenantId: string): Promise<{
+    isValid: boolean;
+    checkedCount: number;
+    brokenAtSequence?: number;
+    reason?: string;
+  }> {
+    const rows = await listTenantAuditLogs(tenantId);
+    let expectedPrevious = GENESIS_AUDIT_HASH;
+    let expectedSequence = 1;
+
+    for (const row of rows) {
+      if (row.sequenceNumber !== expectedSequence) {
+        return {
+          isValid: false,
+          checkedCount: rows.length,
+          brokenAtSequence: expectedSequence,
+          reason: `Audit sequence gap or deletion detected (expected sequence ${expectedSequence}, found ${row.sequenceNumber}).`,
+        };
+      }
+
+      if (row.previousHash !== expectedPrevious) {
+        return {
+          isValid: false,
+          checkedCount: rows.length,
+          brokenAtSequence: row.sequenceNumber,
+          reason: 'Audit chain link mismatch detected.',
+        };
+      }
+
+      let parsedMeta: Record<string, unknown> = {};
+      try {
+        parsedMeta = JSON.parse(row.metadataJson) as Record<string, unknown>;
+      } catch {
+        return {
+          isValid: false,
+          checkedCount: rows.length,
+          brokenAtSequence: row.sequenceNumber,
+          reason: 'Corrupted metadata payload in audit record.',
+        };
+      }
+
+      const createdAtIso =
+        typeof parsedMeta._eventTimestamp === 'string'
+          ? parsedMeta._eventTimestamp
+          : row.createdAt?.toISOString() || '';
+
+      const recomputed = await computeAuditBlockHash({
+        trustId: row.trustId,
+        actorId: row.actorId,
+        action: row.action,
+        metadata: parsedMeta,
+        previousHash: row.previousHash,
+        createdAtIso,
+      });
+
+      if (recomputed !== row.currentHash) {
+        return {
+          isValid: false,
+          checkedCount: rows.length,
+          brokenAtSequence: row.sequenceNumber,
+          reason: 'SHA-256 content digest mismatch detected.',
+        };
+      }
+
+      expectedPrevious = row.currentHash;
+      expectedSequence += 1;
+    }
+
+    return { isValid: true, checkedCount: rows.length };
+  }
+
+  return {
+    appendTenantAuditLog,
+    listTenantAuditLogs,
+    verifyTenantAuditChain,
+  };
 }
+
+const defaultAuditRepo = createAuditRepository(db);
+
+export const appendTenantAuditLog = defaultAuditRepo.appendTenantAuditLog;
+export const listTenantAuditLogs = defaultAuditRepo.listTenantAuditLogs;
+export const verifyTenantAuditChain = defaultAuditRepo.verifyTenantAuditChain;

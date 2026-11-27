@@ -52,6 +52,28 @@ export function createRequireAuth(verifier?: TokenVerifier) {
 
 export const requireAuth = createRequireAuth();
 
+export const VALID_FIDUCIARY_ROLES: readonly ServerFiduciaryRole[] = [
+  'FIDUCIARY_ADMIN',
+  'FIDUCIARY_OPERATOR',
+  'FIDUCIARY_APPROVER',
+  'AUDITOR_READONLY',
+];
+
+export function isValidFiduciaryRole(role: unknown): role is ServerFiduciaryRole {
+  return (
+    typeof role === 'string' &&
+    VALID_FIDUCIARY_ROLES.includes(role as ServerFiduciaryRole)
+  );
+}
+
+export function isVerifiedAdminClaim(decodedToken?: DecodedIdToken): boolean {
+  if (!decodedToken) return false;
+  return (
+    decodedToken.admin === true ||
+    decodedToken.fiduciaryRole === 'FIDUCIARY_ADMIN'
+  );
+}
+
 export function hasAllowedFiduciaryRole(
   role: ServerFiduciaryRole | string,
   allowedRoles: readonly ServerFiduciaryRole[]

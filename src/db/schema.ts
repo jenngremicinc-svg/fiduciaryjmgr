@@ -14,7 +14,8 @@ import {
   pgTable,
   serial,
   text,
-  timestamp
+  timestamp,
+  uniqueIndex
 } from 'drizzle-orm/pg-core';
 
 // ---------------------------------------------------------------------------
@@ -25,24 +26,64 @@ export const users = pgTable('users', {
   id: serial('id').primaryKey(),
   uid: text('uid').notNull().unique(),
   email: text('email').notNull(),
-  role: text('role').notNull().default('FIDUCIARY_OPERATOR'),
+  role: text('role').notNull().default('AUDITOR_READONLY'),
   createdAt: timestamp('created_at').defaultNow(),
 });
 
-export const ledgerAccounts = pgTable('ledger_accounts', {
+export const tenantMemberships = pgTable(
+  'tenant_memberships',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id)
+      .notNull(),
+    tenantId: text('tenant_id').notNull(),
+    role: text('role').notNull().default('AUDITOR_READONLY'),
+    status: text('status').notNull().default('ACTIVE'),
+    grantedBy: text('granted_by').notNull(),
+    createdAt: timestamp('created_at').defaultNow(),
+    updatedAt: timestamp('updated_at').defaultNow(),
+  },
+  table => [
+    uniqueIndex('uk_tenant_membership').on(table.tenantId, table.userId),
+  ]
+);
+
+export const roleAuditEvents = pgTable('role_audit_events', {
   id: serial('id').primaryKey(),
-  userId: integer('user_id')
+  targetUserId: integer('target_user_id')
     .references(() => users.id)
     .notNull(),
-  tenantId: text('tenant_id').notNull(),
-  accountNumber: text('account_number').notNull(),
-  name: text('name').notNull(),
-  type: text('type').notNull(),
-  currency: text('currency').notNull().default('USD'),
-  isControlAccount: boolean('is_control_account').notNull().default(false),
-  status: text('status').notNull().default('active'),
+  targetTenantId: text('target_tenant_id').notNull(),
+  actorUserId: integer('actor_user_id')
+    .references(() => users.id)
+    .notNull(),
+  previousRole: text('previous_role'),
+  newRole: text('new_role').notNull(),
+  reason: text('reason').notNull(),
   createdAt: timestamp('created_at').defaultNow(),
 });
+
+export const ledgerAccounts = pgTable(
+  'ledger_accounts',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id)
+      .notNull(),
+    tenantId: text('tenant_id').notNull(),
+    accountNumber: text('account_number').notNull(),
+    name: text('name').notNull(),
+    type: text('type').notNull(),
+    currency: text('currency').notNull().default('USD'),
+    isControlAccount: boolean('is_control_account').notNull().default(false),
+    status: text('status').notNull().default('active'),
+    createdAt: timestamp('created_at').defaultNow(),
+  },
+  table => [
+    uniqueIndex('uk_ledger_tenant_account').on(table.tenantId, table.accountNumber),
+  ]
+);
 
 export const retentionRegistry = pgTable('retention_registry', {
   id: serial('id').primaryKey(),
@@ -94,26 +135,32 @@ export const accountingPeriods = pgTable('accounting_periods', {
   createdAt: timestamp('created_at').defaultNow(),
 });
 
-export const ledgerEntries = pgTable('ledger_entries', {
-  id: serial('id').primaryKey(),
-  userId: integer('user_id')
-    .references(() => users.id)
-    .notNull(),
-  tenantId: text('tenant_id').notNull(),
-  entryNumber: text('entry_number').notNull(),
-  description: text('description').notNull(),
-  currency: text('currency').notNull().default('USD'),
-  status: text('status').notNull().default('pending_approval'),
-  actorId: text('actor_id').notNull(),
-  approvedBy: text('approved_by'),
-  postedAt: timestamp('posted_at'),
-  reversedByEntryId: integer('reversed_by_entry_id'),
-  reversalReason: text('reversal_reason'),
-  idempotencyKey: text('idempotency_key').notNull().unique(),
-  payloadHash: text('payload_hash').notNull(),
-  entryHash: text('entry_hash').notNull(),
-  createdAt: timestamp('created_at').defaultNow(),
-});
+export const ledgerEntries = pgTable(
+  'ledger_entries',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id)
+      .notNull(),
+    tenantId: text('tenant_id').notNull(),
+    entryNumber: text('entry_number').notNull(),
+    description: text('description').notNull(),
+    currency: text('currency').notNull().default('USD'),
+    status: text('status').notNull().default('pending_approval'),
+    actorId: text('actor_id').notNull(),
+    approvedBy: text('approved_by'),
+    postedAt: timestamp('posted_at'),
+    reversedByEntryId: integer('reversed_by_entry_id'),
+    reversalReason: text('reversal_reason'),
+    idempotencyKey: text('idempotency_key').notNull(),
+    payloadHash: text('payload_hash').notNull(),
+    entryHash: text('entry_hash').notNull(),
+    createdAt: timestamp('created_at').defaultNow(),
+  },
+  table => [
+    uniqueIndex('uk_ledger_tenant_idempotency').on(table.tenantId, table.idempotencyKey),
+  ]
+);
 
 export const journalLines = pgTable('journal_lines', {
   id: serial('id').primaryKey(),
@@ -129,24 +176,31 @@ export const journalLines = pgTable('journal_lines', {
   creditMinor: bigint('credit_minor', { mode: 'number' }).notNull().default(0),
 });
 
-export const fiduciaryAuditLogs = pgTable('fiduciary_audit_logs', {
-  id: serial('id').primaryKey(),
-  userId: integer('user_id')
-    .references(() => users.id)
-    .notNull(),
-  trustId: text('trust_id').notNull(),
-  sequenceNumber: integer('sequence_number').notNull(),
-  actorId: text('actor_id').notNull(),
-  actorName: text('actor_name').notNull(),
-  action: text('action').notNull(),
-  ipAddress: text('ip_address').notNull(),
-  metadataJson: text('metadata_json').notNull(),
-  previousHash: text('previous_hash').notNull(),
-  currentHash: text('current_hash').notNull(),
-  createdAt: timestamp('created_at').defaultNow(),
-});
+export const fiduciaryAuditLogs = pgTable(
+  'fiduciary_audit_logs',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id)
+      .notNull(),
+    trustId: text('trust_id').notNull(),
+    sequenceNumber: integer('sequence_number').notNull(),
+    actorId: text('actor_id').notNull(),
+    actorName: text('actor_name').notNull(),
+    action: text('action').notNull(),
+    ipAddress: text('ip_address').notNull(),
+    metadataJson: text('metadata_json').notNull(),
+    previousHash: text('previous_hash').notNull(),
+    currentHash: text('current_hash').notNull(),
+    createdAt: timestamp('created_at').defaultNow(),
+  },
+  table => [
+    uniqueIndex('uk_audit_trust_seq').on(table.trustId, table.sequenceNumber),
+  ]
+);
 
 export const usersRelations = relations(users, ({ many }) => ({
+  tenantMemberships: many(tenantMemberships),
   ledgerAccounts: many(ledgerAccounts),
   retentionRegistry: many(retentionRegistry),
   legalHolds: many(legalHolds),
@@ -154,6 +208,13 @@ export const usersRelations = relations(users, ({ many }) => ({
   ledgerEntries: many(ledgerEntries),
   journalLines: many(journalLines),
   fiduciaryAuditLogs: many(fiduciaryAuditLogs),
+}));
+
+export const tenantMembershipsRelations = relations(tenantMemberships, ({ one }) => ({
+  user: one(users, {
+    fields: [tenantMemberships.userId],
+    references: [users.id],
+  }),
 }));
 
 export const ledgerAccountsRelations = relations(ledgerAccounts, ({ one }) => ({
@@ -215,13 +276,24 @@ export const fiduciaryAuditLogsRelations = relations(fiduciaryAuditLogs, ({ one 
 // ---------------------------------------------------------------------------
 
 export const MINOR_UNIT_SCALE = 10000; // 4 decimal places (NUMERIC(18, 4))
+export const MAX_SAFE_MONETARY_AMOUNT = 900_000_000_000; // $900B boundary (fits safely in 53-bit integer minor units)
 
 export function toMinorUnits(amount: number | string): number {
   const numeric = typeof amount === 'string' ? Number(amount) : amount;
   if (!Number.isFinite(numeric)) {
     throw new Error(`Invalid monetary amount: ${String(amount)}`);
   }
-  return Math.round(numeric * MINOR_UNIT_SCALE);
+  if (Math.abs(numeric) > MAX_SAFE_MONETARY_AMOUNT) {
+    throw new Error(`Monetary amount exceeds safe precision boundary: ${String(amount)}`);
+  }
+  const scaled = numeric * MINOR_UNIT_SCALE;
+  const rounded = Math.round(scaled);
+  if (Math.abs(scaled - rounded) > 1e-6) {
+    throw new Error(
+      `Monetary amount "${String(amount)}" exceeds 4-decimal-place precision policy.`
+    );
+  }
+  return rounded;
 }
 
 export function fromMinorUnits(minorUnits: number): number {
