@@ -57,6 +57,20 @@ export interface DbJournalLine {
   credit: number;
 }
 
+export interface DbDocumentRegistryEntry {
+  id: string;
+  tenantId: string;
+  documentId: string;
+  title: string;
+  documentType: string;
+  retentionDomain: string;
+  policyCode: string;
+  effectiveDate: string;
+  scheduled_deletion_date: string | null;
+  legalHoldOverride: boolean;
+  createdAt: string;
+}
+
 /**
  * Validates the double-entry invariant for journal entries using exact integer minor units
  * (10^-4 precision matching PostgreSQL NUMERIC(18, 4)), avoiding IEEE-754 float drift.
@@ -230,6 +244,30 @@ CREATE POLICY tenant_isolation_journal_lines ON ledger.journal_lines
     WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
 
 CREATE POLICY tenant_isolation_audit_logs ON audit.fiduciary_audit_logs
+    USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
+
+-- FND-15: Document Retention Registry with scheduled_deletion_date & legal hold override
+CREATE SCHEMA IF NOT EXISTS retention;
+
+CREATE TABLE IF NOT EXISTS retention.document_registry (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id UUID NOT NULL,
+    document_id VARCHAR(128) NOT NULL,
+    title VARCHAR(255) NOT NULL,
+    document_type VARCHAR(48) NOT NULL,
+    retention_domain VARCHAR(48) NOT NULL,
+    policy_code VARCHAR(32) NOT NULL,
+    effective_date DATE NOT NULL,
+    scheduled_deletion_date DATE,
+    legal_hold_override BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    CONSTRAINT uk_tenant_registry_doc UNIQUE (tenant_id, document_id)
+);
+
+ALTER TABLE retention.document_registry ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY tenant_isolation_document_registry ON retention.document_registry
     USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
     WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid);
 `;

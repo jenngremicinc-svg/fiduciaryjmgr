@@ -233,6 +233,45 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidRetentionRegistryEntry(data, docId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'document_id', 'title', 'document_type',
+          'retention_domain', 'policy_code', 'effective_date',
+          'scheduled_deletion_date', 'legal_hold_override', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'ownerId', 'document_id', 'title', 'document_type',
+          'retention_domain', 'policy_code', 'effective_date',
+          'scheduled_deletion_date', 'legal_hold_override', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == docId &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        data.document_id is string &&
+        data.document_id.size() >= 2 &&
+        data.document_id.size() <= 128 &&
+        data.title is string &&
+        data.title.size() >= 3 &&
+        data.title.size() <= 200 &&
+        data.document_type in [
+          'TRUST_INSTRUMENT', 'TAX_RECORD', 'LEDGER_JOURNAL',
+          'EVIDENCE_VAULT', 'BENEFICIARY_NOTICE', 'AUDIT_TRAIL', 'DRAFT_INSTRUMENT'
+        ] &&
+        data.retention_domain in [
+          'TRUST_INSTRUMENT', 'LEDGER_JOURNALS', 'EVIDENCE_VAULT',
+          'BENEFICIARY_NOTICES', 'AUDIT_TRAIL'
+        ] &&
+        data.policy_code is string &&
+        data.policy_code.size() >= 3 &&
+        data.policy_code.size() <= 32 &&
+        isValidDateStr(data.effective_date) &&
+        (data.scheduled_deletion_date == null || isValidDateStr(data.scheduled_deletion_date)) &&
+        data.legal_hold_override is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // -------------------------------------------------------------------------
     // Collection Rules
     // -------------------------------------------------------------------------
@@ -474,6 +513,30 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'remediationState', 'reviewerNotes', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // FND-15 Document Retention Registry
+    match /retentionRegistry/{docId} {
+      allow get: if isValidId(docId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerifiedUser() &&
+        isValidId(docId) &&
+        isValidRetentionRegistryEntry(incoming(), docId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(docId) &&
+        isValidRetentionRegistryEntry(incoming(), docId) &&
+        (existing().ownerId == request.auth.uid || isAdmin()) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().document_id == existing().document_id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'legal_hold_override', 'scheduled_deletion_date', 'updatedAt'
         ]);
       allow delete: if false;
     }

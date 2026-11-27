@@ -23,7 +23,9 @@ import {
   Unlock,
   Clock,
   LogIn,
-  Database
+  Database,
+  CalendarClock,
+  FileText
 } from 'lucide-react';
 import {
   collection,
@@ -37,6 +39,12 @@ import {
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { useFirebase } from '../contexts/FirebaseContext';
+import {
+  RetentionPolicyEngine,
+  RetentionDocumentType,
+  DocumentRegistryEntry,
+  DispositionOutcome
+} from '../services/RetentionPolicyEngine';
 
 export type LegalHoldStatus = 'ACTIVE' | 'PENDING_RELEASE' | 'RELEASED';
 
@@ -72,20 +80,14 @@ export interface LegalHoldRecord {
   preservationDirective: string;
 }
 
-export interface RetentionTarget {
-  recordId: string;
-  label: string;
-  domain: RetentionDomain;
-  retentionPolicy: string;
-  scheduledPurgeDate: string;
-}
-
 export interface PurgeCheckLogEntry {
   id: string;
   checkedAt: string;
   recordId: string;
+  documentType: RetentionDocumentType;
   domain: RetentionDomain;
-  outcome: 'BLOCKED' | 'ELIGIBLE';
+  scheduledDeletionDate: string | null;
+  outcome: DispositionOutcome;
   blockingHoldIds: string[];
   reason: string;
 }
@@ -179,82 +181,134 @@ const INITIAL_LEGAL_HOLDS: LegalHoldRecord[] = [
   }
 ];
 
-const RETENTION_TARGETS: RetentionTarget[] = [
+const DOC_TYPE_LABELS: Record<RetentionDocumentType, string> = {
+  TRUST_INSTRUMENT: 'Trust Instrument (Permanent)',
+  TAX_RECORD: 'Tax Record / 1041 (7 Years)',
+  LEDGER_JOURNAL: 'Ledger & Journal (7 Years)',
+  EVIDENCE_VAULT: 'Evidence Vault (5 Years)',
+  BENEFICIARY_NOTICE: 'Beneficiary Notice (1 Year)',
+  AUDIT_TRAIL: 'Audit Hash Trail (Permanent)',
+  DRAFT_INSTRUMENT: 'Working Draft (90 Days)'
+};
+
+const INITIAL_REGISTRY_SEED: Array<{
+  documentId: string;
+  title: string;
+  documentType: RetentionDocumentType;
+  effectiveDate: string;
+}> = [
   {
-    recordId: 'JE-2026-0092',
-    label: 'JE-2026-0092 — Quarterly Liquidity Allocation Journal',
-    domain: 'LEDGER_JOURNALS',
-    retentionPolicy: 'RET-FIN-07 (7-Year Ledger Retention)',
-    scheduledPurgeDate: '2026-11-30'
+    documentId: 'DOC-2026-0049219',
+    title: 'Recorded Grant Deed & Trust Certification',
+    documentType: 'TRUST_INSTRUMENT',
+    effectiveDate: '2026-01-15'
   },
   {
-    recordId: 'DOC-2026-0049219',
-    label: 'DOC-2026-0049219 — Recorded Grant Deed & Trust Cert',
-    domain: 'TRUST_INSTRUMENT',
-    retentionPolicy: 'RET-INST-PERM (Permanent Instrument Hold)',
-    scheduledPurgeDate: '2026-11-30'
+    documentId: 'TAX-2025-1041',
+    title: 'Form 1041 Fiduciary Income Tax Filing (Legacy Archive)',
+    documentType: 'TAX_RECORD',
+    effectiveDate: '2018-04-15'
   },
   {
-    recordId: 'EV-9910',
-    label: 'EV-9910 — KBA & Webhook Execution Passport',
-    domain: 'EVIDENCE_VAULT',
-    retentionPolicy: 'RET-EVD-05 (5-Year Evidence Vault Cycle)',
-    scheduledPurgeDate: '2026-11-30'
+    documentId: 'JE-2026-0092',
+    title: 'Quarterly Liquidity Allocation Journal',
+    documentType: 'LEDGER_JOURNAL',
+    effectiveDate: '2026-09-30'
   },
   {
-    recordId: 'COMM-2025-118',
-    label: 'COMM-2025-118 — Beneficiary Quarterly Notice Archive',
-    domain: 'BENEFICIARY_NOTICES',
-    retentionPolicy: 'RET-COMM-01 (1-Year Ephemeral Notice Purge)',
-    scheduledPurgeDate: '2026-11-30'
+    documentId: 'EV-9910',
+    title: 'KBA & Webhook Execution Passport',
+    documentType: 'EVIDENCE_VAULT',
+    effectiveDate: '2021-10-12'
   },
   {
-    recordId: 'LEASE-2024-400',
-    label: 'LEASE-2024-400 — Expired Commercial Lease Draft',
-    domain: 'TRUST_INSTRUMENT',
-    retentionPolicy: 'RET-DRAFT-90D (90-Day Draft Expiration)',
-    scheduledPurgeDate: '2026-11-30'
+    documentId: 'COMM-2025-118',
+    title: 'Beneficiary Quarterly Distribution Notice Archive',
+    documentType: 'BENEFICIARY_NOTICE',
+    effectiveDate: '2025-11-01'
+  },
+  {
+    documentId: 'LEASE-2024-400',
+    title: 'Expired Commercial Lease Draft',
+    documentType: 'DRAFT_INSTRUMENT',
+    effectiveDate: '2024-06-01'
+  },
+  {
+    documentId: 'AUD-CHAIN-001',
+    title: 'FND-04 SHA-256 Evidentiary Audit Chain Checkpoint',
+    documentType: 'AUDIT_TRAIL',
+    effectiveDate: '2026-01-01'
   }
 ];
+
+const INITIAL_REGISTRY_ENTRIES: DocumentRegistryEntry[] = INITIAL_REGISTRY_SEED.map(item =>
+  RetentionPolicyEngine.buildRegistryEntry({
+    ...item,
+    activeLegalHolds: INITIAL_LEGAL_HOLDS
+  })
+);
 
 export const LegalHoldManager: React.FC<Props> = ({ trustId }) => {
   const { user, authReady, signInWithGoogle, isSigningIn } = useFirebase();
   const [holds, setHolds] = useState<LegalHoldRecord[]>(INITIAL_LEGAL_HOLDS);
+  const [rawRegistryEntries, setRawRegistryEntries] = useState<DocumentRegistryEntry[]>(
+    INITIAL_REGISTRY_ENTRIES
+  );
   const [loadingHolds, setLoadingHolds] = useState(false);
+  const [loadingRegistry, setLoadingRegistry] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<'ALL' | LegalHoldStatus>('ALL');
   const [searchTerm, setSearchTerm] = useState('');
 
   // Deletion cycle evaluator state
-  const [selectedRecordId, setSelectedRecordId] = useState<string>(RETENTION_TARGETS[0].recordId);
+  const [selectedRecordId, setSelectedRecordId] = useState<string>(
+    INITIAL_REGISTRY_ENTRIES[4].document_id
+  );
   const [customRecordId, setCustomRecordId] = useState<string>('');
-  const [selectedDomain, setSelectedDomain] = useState<RetentionDomain>('LEDGER_JOURNALS');
+  const [selectedDocType, setSelectedDocType] = useState<RetentionDocumentType>('BENEFICIARY_NOTICE');
+  const [simulationDate, setSimulationDate] = useState<string>(
+    new Date().toISOString().split('T')[0]
+  );
   const [purgeLog, setPurgeLog] = useState<PurgeCheckLogEntry[]>([
     {
       id: 'chk-init-1',
       checkedAt: '2026-11-27T09:45:00Z',
       recordId: 'COMM-2025-118',
+      documentType: 'BENEFICIARY_NOTICE',
       domain: 'BENEFICIARY_NOTICES',
-      outcome: 'BLOCKED',
+      scheduledDeletionDate: '2026-11-01',
+      outcome: 'BLOCKED_BY_LEGAL_HOLD',
       blockingHoldIds: ['LH-2026-0041'],
-      reason: 'Automatic 1-year purge halted by active litigation hold LH-2026-0041.'
+      reason: 'Legal hold override active (LH-2026-0041): automatic deletion blocked regardless of scheduled deletion date.'
     },
     {
       id: 'chk-init-2',
       checkedAt: '2026-11-27T08:15:00Z',
       recordId: 'LEASE-2024-400',
+      documentType: 'DRAFT_INSTRUMENT',
       domain: 'TRUST_INSTRUMENT',
-      outcome: 'ELIGIBLE',
+      scheduledDeletionDate: '2024-08-30',
+      outcome: 'ELIGIBLE_FOR_PURGE',
       blockingHoldIds: [],
-      reason: 'Prior hold LH-2025-0019 released (STIP-ORDER-2026-0718); eligible for scheduled disposition.'
+      reason: 'Scheduled deletion date 2024-08-30 reached with zero active legal hold overrides.'
     }
   ]);
 
   // Modal / Drawer states
   const [showCreateModal, setShowCreateModal] = useState(false);
+  const [showRegisterDocModal, setShowRegisterDocModal] = useState(false);
+  const [showRulesModal, setShowRulesModal] = useState(false);
   const [inspectedHold, setInspectedHold] = useState<LegalHoldRecord | null>(null);
   const [releaseTargetHold, setReleaseTargetHold] = useState<LegalHoldRecord | null>(null);
   const [releaseAuthRef, setReleaseAuthRef] = useState('');
+
+  // Register Document form state
+  const [newRegDocId, setNewRegDocId] = useState('');
+  const [newRegTitle, setNewRegTitle] = useState('');
+  const [newRegDocType, setNewRegDocType] = useState<RetentionDocumentType>('TAX_RECORD');
+  const [newRegEffectiveDate, setNewRegEffectiveDate] = useState(
+    new Date().toISOString().split('T')[0]
+  );
 
   // Create Hold form state
   const [newMatterTitle, setNewMatterTitle] = useState('');
@@ -316,6 +370,59 @@ export const LegalHoldManager: React.FC<Props> = ({ trustId }) => {
     return () => unsubscribe();
   }, [authReady, user]);
 
+  React.useEffect(() => {
+    if (!authReady) return;
+    if (!user) {
+      setRawRegistryEntries(INITIAL_REGISTRY_ENTRIES);
+      setLoadingRegistry(false);
+      return;
+    }
+
+    setLoadingRegistry(true);
+    const registryQuery = query(
+      collection(db, 'retentionRegistry'),
+      where('ownerId', '==', user.uid)
+    );
+
+    const unsubscribe = onSnapshot(
+      registryQuery,
+      snapshot => {
+        const synced: DocumentRegistryEntry[] = snapshot.docs.map(docSnap => {
+          const data = docSnap.data();
+          return {
+            id: docSnap.id,
+            document_id: String(data.document_id || ''),
+            title: String(data.title || ''),
+            document_type: (data.document_type as RetentionDocumentType) || 'TRUST_INSTRUMENT',
+            retention_domain: (data.retention_domain as RetentionDomain) || 'TRUST_INSTRUMENT',
+            policy_code: String(data.policy_code || ''),
+            effective_date: String(data.effective_date || ''),
+            scheduled_deletion_date:
+              data.scheduled_deletion_date === null
+                ? null
+                : String(data.scheduled_deletion_date || ''),
+            legal_hold_override: Boolean(data.legal_hold_override),
+            blocking_hold_ids: []
+          };
+        });
+        synced.sort((a, b) => a.document_id.localeCompare(b.document_id));
+        setRawRegistryEntries(synced);
+        setLoadingRegistry(false);
+      },
+      error => {
+        setLoadingRegistry(false);
+        handleFirestoreError(error, OperationType.LIST, 'retentionRegistry');
+      }
+    );
+
+    return () => unsubscribe();
+  }, [authReady, user]);
+
+  const registryEntries = useMemo(
+    () => RetentionPolicyEngine.reconcileRegistryWithHolds(rawRegistryEntries, holds),
+    [rawRegistryEntries, holds]
+  );
+
   const activeHolds = useMemo(
     () => holds.filter(h => h.status === 'ACTIVE' || h.status === 'PENDING_RELEASE'),
     [holds]
@@ -327,7 +434,11 @@ export const LegalHoldManager: React.FC<Props> = ({ trustId }) => {
   );
 
   const blockedCyclesCount = useMemo(
-    () => purgeLog.filter(entry => entry.outcome === 'BLOCKED').length,
+    () =>
+      purgeLog.filter(
+        entry =>
+          entry.outcome === 'BLOCKED_BY_LEGAL_HOLD' || entry.outcome === 'PERMANENT_RETENTION'
+      ).length,
     [purgeLog]
   );
 
@@ -348,43 +459,75 @@ export const LegalHoldManager: React.FC<Props> = ({ trustId }) => {
 
   const handleSelectTarget = (recId: string) => {
     setSelectedRecordId(recId);
-    const preset = RETENTION_TARGETS.find(t => t.recordId === recId);
+    const preset = registryEntries.find(t => t.document_id === recId);
     if (preset) {
-      setSelectedDomain(preset.domain);
+      setSelectedDocType(preset.document_type);
     }
   };
 
   const evaluateDeletionCycle = () => {
-    const targetId = customRecordId.trim() || selectedRecordId;
-    const targetDomain = selectedDomain;
+    const customId = customRecordId.trim();
+    const matchedEntry = !customId
+      ? registryEntries.find(e => e.document_id === selectedRecordId)
+      : registryEntries.find(e => e.document_id.toLowerCase() === customId.toLowerCase());
 
-    // A hold blocks deletion if it is ACTIVE or PENDING_RELEASE and either explicitly lists the recordId
-    // or governs the target record's retention domain.
-    const blockingHolds = activeHolds.filter(
-      h =>
-        h.coveredRecordIds.some(id => id.toLowerCase() === targetId.toLowerCase()) ||
-        h.scopes.includes(targetDomain)
-    );
+    const targetEntry: DocumentRegistryEntry =
+      matchedEntry ||
+      RetentionPolicyEngine.buildRegistryEntry({
+        documentId: customId || selectedRecordId,
+        title: 'Ad-Hoc Registry Target',
+        documentType: selectedDocType,
+        effectiveDate: simulationDate,
+        activeLegalHolds: holds
+      });
 
-    const outcome: 'BLOCKED' | 'ELIGIBLE' = blockingHolds.length > 0 ? 'BLOCKED' : 'ELIGIBLE';
-    const blockingHoldIds = blockingHolds.map(h => h.id);
-
-    const reason =
-      outcome === 'BLOCKED'
-        ? `Automatic deletion cycle blocked by ${blockingHoldIds.join(', ')} covering ${DOMAIN_LABELS[targetDomain]}.`
-        : `No active legal holds cover ${targetId} (${DOMAIN_LABELS[targetDomain]}). Permitted for scheduled retention workflow.`;
+    let evaluation;
+    try {
+      evaluation = RetentionPolicyEngine.evaluateDisposition(
+        targetEntry,
+        holds,
+        simulationDate
+      );
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Invalid simulation date.');
+      return;
+    }
 
     const entry: PurgeCheckLogEntry = {
       id: `chk-${Date.now()}`,
       checkedAt: new Date().toISOString(),
-      recordId: targetId,
-      domain: targetDomain,
-      outcome,
-      blockingHoldIds,
-      reason
+      recordId: evaluation.documentId,
+      documentType: evaluation.documentType,
+      domain: targetEntry.retention_domain,
+      scheduledDeletionDate: evaluation.scheduled_deletion_date,
+      outcome: evaluation.outcome,
+      blockingHoldIds: evaluation.blockingHoldIds,
+      reason: evaluation.reason
     };
 
     setPurgeLog(prev => [entry, ...prev]);
+  };
+
+  const syncRegistryOverridesToFirestore = async (nextHolds: LegalHoldRecord[]) => {
+    if (!user || rawRegistryEntries.length === 0) return;
+    const reconciled = RetentionPolicyEngine.reconcileRegistryWithHolds(
+      rawRegistryEntries,
+      nextHolds
+    );
+    for (const item of reconciled) {
+      const existing = rawRegistryEntries.find(r => r.id === item.id);
+      if (existing && existing.legal_hold_override !== item.legal_hold_override) {
+        try {
+          await updateDoc(doc(db, 'retentionRegistry', item.id), {
+            legal_hold_override: item.legal_hold_override,
+            scheduled_deletion_date: item.scheduled_deletion_date,
+            updatedAt: serverTimestamp()
+          });
+        } catch (error) {
+          handleFirestoreError(error, OperationType.UPDATE, `retentionRegistry/${item.id}`);
+        }
+      }
+    }
   };
 
   const handleToggleScope = (domain: RetentionDomain) => {
@@ -422,6 +565,96 @@ export const LegalHoldManager: React.FC<Props> = ({ trustId }) => {
     }
   };
 
+  const handleSeedRegistry = async () => {
+    if (!user) return;
+    setFormError(null);
+    for (const seedItem of INITIAL_REGISTRY_SEED) {
+      const built = RetentionPolicyEngine.buildRegistryEntry({
+        ...seedItem,
+        activeLegalHolds: holds
+      });
+      const safeId = built.id.slice(0, 128);
+      try {
+        await setDoc(doc(db, 'retentionRegistry', safeId), {
+          id: safeId,
+          ownerId: user.uid,
+          document_id: built.document_id.slice(0, 128),
+          title: built.title.slice(0, 200),
+          document_type: built.document_type,
+          retention_domain: built.retention_domain,
+          policy_code: built.policy_code.slice(0, 32),
+          effective_date: built.effective_date,
+          scheduled_deletion_date: built.scheduled_deletion_date,
+          legal_hold_override: built.legal_hold_override,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp()
+        });
+      } catch (error) {
+        handleFirestoreError(error, OperationType.CREATE, `retentionRegistry/${safeId}`);
+      }
+    }
+  };
+
+  const handleRegisterDocument = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFormError(null);
+    const docIdTrimmed = newRegDocId.trim();
+    const titleTrimmed = newRegTitle.trim();
+    if (docIdTrimmed.length < 2) {
+      setFormError('Document ID must be at least 2 characters.');
+      return;
+    }
+    if (titleTrimmed.length < 3) {
+      setFormError('Document title must be at least 3 characters.');
+      return;
+    }
+
+    let built: DocumentRegistryEntry;
+    try {
+      built = RetentionPolicyEngine.buildRegistryEntry({
+        documentId: docIdTrimmed.slice(0, 128),
+        title: titleTrimmed.slice(0, 200),
+        documentType: newRegDocType,
+        effectiveDate: newRegEffectiveDate,
+        activeLegalHolds: holds
+      });
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Invalid effective date.');
+      return;
+    }
+
+    const safeId = built.id.slice(0, 128);
+    if (user) {
+      try {
+        await setDoc(doc(db, 'retentionRegistry', safeId), {
+          id: safeId,
+          ownerId: user.uid,
+          document_id: built.document_id,
+          title: built.title,
+          document_type: built.document_type,
+          retention_domain: built.retention_domain,
+          policy_code: built.policy_code,
+          effective_date: built.effective_date,
+          scheduled_deletion_date: built.scheduled_deletion_date,
+          legal_hold_override: built.legal_hold_override,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp()
+        });
+      } catch (error) {
+        handleFirestoreError(error, OperationType.CREATE, `retentionRegistry/${safeId}`);
+      }
+    } else {
+      setRawRegistryEntries(prev => {
+        const withoutDup = prev.filter(item => item.id !== safeId);
+        return [{ ...built, id: safeId }, ...withoutDup];
+      });
+    }
+
+    setShowRegisterDocModal(false);
+    setNewRegDocId('');
+    setNewRegTitle('');
+  };
+
   const handleCreateHold = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
@@ -454,17 +687,33 @@ export const LegalHoldManager: React.FC<Props> = ({ trustId }) => {
       'Suspend automated retention purging and enforce immutable preservation across designated fiduciary scopes.'
     ).slice(0, 1000);
 
+    const created: LegalHoldRecord = {
+      id: holdId,
+      matterTitle: newMatterTitle.trim(),
+      caseReference: newCaseRef.trim(),
+      trigger: newTrigger,
+      custodian: newCustodian.trim() || 'Fiduciary Compliance',
+      issuingAuthority: newAuthority.trim() || 'Internal Counsel',
+      scopes: newScopes,
+      coveredRecordIds: coveredRecords,
+      protectedRecordCount: protectedCount,
+      effectiveAt: effectiveDate,
+      reviewDate,
+      status: 'ACTIVE',
+      preservationDirective: directive
+    };
+
     if (user) {
       try {
         await setDoc(doc(db, 'legalHolds', holdId), {
           id: holdId,
           ownerId: user.uid,
-          matterTitle: newMatterTitle.trim().slice(0, 160),
-          caseReference: newCaseRef.trim().slice(0, 64),
-          trigger: newTrigger,
-          custodian: (newCustodian.trim() || 'Fiduciary Compliance').slice(0, 120),
-          issuingAuthority: (newAuthority.trim() || 'Internal Counsel').slice(0, 120),
-          scopes: newScopes.slice(0, 10),
+          matterTitle: created.matterTitle.slice(0, 160),
+          caseReference: created.caseReference.slice(0, 64),
+          trigger: created.trigger,
+          custodian: created.custodian.slice(0, 120),
+          issuingAuthority: created.issuingAuthority.slice(0, 120),
+          scopes: created.scopes.slice(0, 10),
           coveredRecordIds: coveredRecords,
           protectedRecordCount: protectedCount,
           effectiveAt: effectiveDate,
@@ -474,25 +723,11 @@ export const LegalHoldManager: React.FC<Props> = ({ trustId }) => {
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp()
         });
+        await syncRegistryOverridesToFirestore([created, ...holds]);
       } catch (error) {
         handleFirestoreError(error, OperationType.CREATE, `legalHolds/${holdId}`);
       }
     } else {
-      const created: LegalHoldRecord = {
-        id: holdId,
-        matterTitle: newMatterTitle.trim(),
-        caseReference: newCaseRef.trim(),
-        trigger: newTrigger,
-        custodian: newCustodian.trim() || 'Fiduciary Compliance',
-        issuingAuthority: newAuthority.trim() || 'Internal Counsel',
-        scopes: newScopes,
-        coveredRecordIds: coveredRecords,
-        protectedRecordCount: protectedCount,
-        effectiveAt: effectiveDate,
-        reviewDate,
-        status: 'ACTIVE',
-        preservationDirective: directive
-      };
       setHolds(prev => [created, ...prev]);
     }
 
@@ -514,6 +749,16 @@ export const LegalHoldManager: React.FC<Props> = ({ trustId }) => {
 
     const today = new Date().toISOString().split('T')[0];
     const authRef = releaseAuthRef.trim().slice(0, 128);
+    const updatedHolds = holds.map(h =>
+      h.id === releaseTargetHold.id
+        ? {
+            ...h,
+            status: 'RELEASED' as const,
+            releasedAt: today,
+            releaseAuthorizationRef: authRef
+          }
+        : h
+    );
 
     if (user) {
       try {
@@ -523,22 +768,12 @@ export const LegalHoldManager: React.FC<Props> = ({ trustId }) => {
           releaseAuthorizationRef: authRef,
           updatedAt: serverTimestamp()
         });
+        await syncRegistryOverridesToFirestore(updatedHolds);
       } catch (error) {
         handleFirestoreError(error, OperationType.UPDATE, `legalHolds/${releaseTargetHold.id}`);
       }
     } else {
-      setHolds(prev =>
-        prev.map(h =>
-          h.id === releaseTargetHold.id
-            ? {
-                ...h,
-                status: 'RELEASED',
-                releasedAt: today,
-                releaseAuthorizationRef: authRef
-              }
-            : h
-        )
-      );
+      setHolds(updatedHolds);
     }
 
     setReleaseTargetHold(null);
@@ -574,20 +809,34 @@ export const LegalHoldManager: React.FC<Props> = ({ trustId }) => {
           </p>
         </div>
 
-        <div className="flex items-center gap-3 self-start md:self-auto shrink-0">
+        <div className="flex flex-wrap items-center gap-3 self-start md:self-auto shrink-0">
           {!user && (
             <button
               onClick={signInWithGoogle}
               disabled={isSigningIn}
-              className="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-sm font-semibold rounded-lg transition-colors cursor-pointer flex items-center gap-2 whitespace-nowrap"
+              className="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-sm font-semibold rounded-lg transition-colors cursor-pointer flex items-center gap-2 whitespace-nowrap shrink-0"
             >
               <LogIn className="w-4 h-4 text-amber-400" />
               <span>{isSigningIn ? 'Signing in...' : 'Sign in to Sync'}</span>
             </button>
           )}
           <button
+            onClick={() => setShowRulesModal(true)}
+            className="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-sm font-semibold rounded-lg transition-colors cursor-pointer flex items-center gap-2 whitespace-nowrap shrink-0"
+          >
+            <CalendarClock className="w-4 h-4 text-amber-400" />
+            <span>Retention Rules</span>
+          </button>
+          <button
+            onClick={() => setShowRegisterDocModal(true)}
+            className="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-sm font-semibold rounded-lg transition-colors cursor-pointer flex items-center gap-2 whitespace-nowrap shrink-0"
+          >
+            <FileText className="w-4 h-4 text-amber-400" />
+            <span>Register Document</span>
+          </button>
+          <button
             onClick={() => setShowCreateModal(true)}
-            className="px-4 py-2.5 bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-semibold rounded-lg transition-colors cursor-pointer flex items-center gap-2 whitespace-nowrap"
+            className="px-4 py-2.5 bg-amber-500 hover:bg-amber-400 text-slate-950 text-sm font-semibold rounded-lg transition-colors cursor-pointer flex items-center gap-2 whitespace-nowrap shrink-0"
           >
             <Plus className="w-4 h-4" />
             <span>Issue Legal Hold</span>
@@ -635,13 +884,13 @@ export const LegalHoldManager: React.FC<Props> = ({ trustId }) => {
         </div>
 
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-1">
-          <span className="text-xs font-medium text-slate-400">Blocked Deletion Cycles</span>
+          <span className="text-xs font-medium text-slate-400">Hold-Overridden Registry Docs</span>
           <div className="text-2xl font-bold text-white font-mono tabular-nums">
-            {blockedCyclesCount}
+            {registryEntries.filter(r => r.legal_hold_override).length} / {registryEntries.length}
           </div>
           <div className="text-xs text-emerald-400 flex items-center gap-1.5 pt-1">
             <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-            <span>Zero unauthorized purges</span>
+            <span>{blockedCyclesCount} purge cycles halted</span>
           </div>
         </div>
 
@@ -665,36 +914,36 @@ export const LegalHoldManager: React.FC<Props> = ({ trustId }) => {
               <span>Retention Purge Cycle Gatekeeper</span>
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Test whether an automated retention deletion job is blocked or permitted for a fiduciary record or domain.
+              Evaluate `scheduled_deletion_date`, permanent instrument locks, and active legal hold overrides before executing any purge batch.
             </p>
           </div>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
-          <div className="lg:col-span-5">
+          <div className="lg:col-span-4">
             <label className="block text-xs font-medium text-slate-300 mb-1.5">
-              Target Fiduciary Record
+              Registry Document
             </label>
             <select
               value={selectedRecordId}
               onChange={e => handleSelectTarget(e.target.value)}
               className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-amber-500"
             >
-              {RETENTION_TARGETS.map(target => (
-                <option key={target.recordId} value={target.recordId}>
-                  {target.label}
+              {registryEntries.map(entry => (
+                <option key={entry.id} value={entry.document_id}>
+                  {entry.document_id} — {entry.title}
                 </option>
               ))}
             </select>
           </div>
 
-          <div className="lg:col-span-3">
+          <div className="lg:col-span-2">
             <label className="block text-xs font-medium text-slate-300 mb-1.5">
-              Custom Record ID (Optional)
+              Custom Doc ID
             </label>
             <input
               type="text"
-              placeholder="e.g. JE-2026-0092"
+              placeholder="e.g. TAX-2019-01"
               value={customRecordId}
               onChange={e => setCustomRecordId(e.target.value)}
               className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white placeholder-slate-500 font-mono focus:outline-none focus:border-amber-500"
@@ -703,26 +952,38 @@ export const LegalHoldManager: React.FC<Props> = ({ trustId }) => {
 
           <div className="lg:col-span-2">
             <label className="block text-xs font-medium text-slate-300 mb-1.5">
-              Retention Domain
+              Document Type
             </label>
             <select
-              value={selectedDomain}
-              onChange={e => setSelectedDomain(e.target.value as RetentionDomain)}
+              value={selectedDocType}
+              onChange={e => setSelectedDocType(e.target.value as RetentionDocumentType)}
               className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-amber-500"
             >
-              {(Object.keys(DOMAIN_LABELS) as RetentionDomain[]).map(dom => (
-                <option key={dom} value={dom}>
-                  {DOMAIN_LABELS[dom]}
+              {(Object.keys(DOC_TYPE_LABELS) as RetentionDocumentType[]).map(dt => (
+                <option key={dt} value={dt}>
+                  {DOC_TYPE_LABELS[dt]}
                 </option>
               ))}
             </select>
           </div>
 
           <div className="lg:col-span-2">
+            <label className="block text-xs font-medium text-slate-300 mb-1.5">
+              Purge Check Date
+            </label>
+            <input
+              type="date"
+              value={simulationDate}
+              onChange={e => setSimulationDate(e.target.value)}
+              className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white font-mono tabular-nums focus:outline-none focus:border-amber-500"
+            />
+          </div>
+
+          <div className="lg:col-span-2">
             <button
               type="button"
               onClick={evaluateDeletionCycle}
-              className="w-full px-4 py-2 bg-slate-800 hover:bg-slate-700 border border-slate-600 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer flex items-center justify-center gap-2 whitespace-nowrap"
+              className="w-full px-4 py-2 bg-slate-800 hover:bg-slate-700 border border-slate-600 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
             >
               <Play className="w-3.5 h-3.5 text-amber-400" />
               <span>Test Purge</span>
@@ -734,26 +995,38 @@ export const LegalHoldManager: React.FC<Props> = ({ trustId }) => {
         {latestCheck && (
           <div
             className={`p-4 rounded-lg border flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 ${
-              latestCheck.outcome === 'BLOCKED'
+              latestCheck.outcome === 'BLOCKED_BY_LEGAL_HOLD'
                 ? 'bg-rose-950/30 border-rose-800/70 text-rose-200'
-                : 'bg-emerald-950/30 border-emerald-800/70 text-emerald-200'
+                : latestCheck.outcome === 'ELIGIBLE_FOR_PURGE'
+                  ? 'bg-emerald-950/30 border-emerald-800/70 text-emerald-200'
+                  : 'bg-amber-950/20 border-amber-800/60 text-amber-200'
             }`}
           >
             <div className="flex items-start gap-3">
-              {latestCheck.outcome === 'BLOCKED' ? (
+              {latestCheck.outcome === 'BLOCKED_BY_LEGAL_HOLD' ? (
                 <ShieldAlert className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
-              ) : (
+              ) : latestCheck.outcome === 'ELIGIBLE_FOR_PURGE' ? (
                 <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+              ) : (
+                <Lock className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
               )}
               <div className="space-y-0.5">
-                <div className="text-sm font-semibold flex items-center gap-2">
+                <div className="text-sm font-semibold flex flex-wrap items-center gap-2">
                   <span>
-                    {latestCheck.outcome === 'BLOCKED'
-                      ? 'Automatic Deletion Blocked'
-                      : 'Eligible for Scheduled Disposition'}
+                    {latestCheck.outcome === 'BLOCKED_BY_LEGAL_HOLD'
+                      ? 'Automatic Deletion Blocked (Legal Hold Override)'
+                      : latestCheck.outcome === 'PERMANENT_RETENTION'
+                        ? 'Permanent Retention Lock'
+                        : latestCheck.outcome === 'SCHEDULED'
+                          ? 'Retained Until Scheduled Deletion Date'
+                          : 'Eligible for Scheduled Disposition'}
                   </span>
                   <span aria-hidden="true">·</span>
                   <span className="font-mono text-xs">{latestCheck.recordId}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono text-xs tabular-nums">
+                    scheduled_deletion_date: {latestCheck.scheduledDeletionDate ?? 'NULL (Permanent)'}
+                  </span>
                 </div>
                 <p className="text-xs text-slate-300">{latestCheck.reason}</p>
               </div>
@@ -775,7 +1048,8 @@ export const LegalHoldManager: React.FC<Props> = ({ trustId }) => {
                 <tr className="border-b border-slate-800 text-slate-400">
                   <th className="py-2 pr-4 font-medium">Timestamp</th>
                   <th className="py-2 pr-4 font-medium">Record ID</th>
-                  <th className="py-2 pr-4 font-medium">Domain</th>
+                  <th className="py-2 pr-4 font-medium">Document Type</th>
+                  <th className="py-2 pr-4 font-medium">Scheduled Deletion</th>
                   <th className="py-2 pr-4 font-medium">Gatekeeper Outcome</th>
                   <th className="py-2 font-medium">Blocking Hold(s)</th>
                 </tr>
@@ -790,18 +1064,31 @@ export const LegalHoldManager: React.FC<Props> = ({ trustId }) => {
                       {entry.recordId}
                     </td>
                     <td className="py-2.5 pr-4 text-slate-300 whitespace-nowrap">
-                      {DOMAIN_LABELS[entry.domain]}
+                      {entry.documentType}
+                    </td>
+                    <td className="py-2.5 pr-4 font-mono tabular-nums text-slate-300 whitespace-nowrap">
+                      {entry.scheduledDeletionDate ?? 'Permanent'}
                     </td>
                     <td className="py-2.5 pr-4 whitespace-nowrap">
-                      {entry.outcome === 'BLOCKED' ? (
+                      {entry.outcome === 'BLOCKED_BY_LEGAL_HOLD' ? (
                         <span className="inline-flex items-center gap-1.5 text-rose-400 font-semibold">
                           <XCircle className="w-3.5 h-3.5" />
-                          <span>Blocked</span>
+                          <span>Blocked (Hold Override)</span>
+                        </span>
+                      ) : entry.outcome === 'PERMANENT_RETENTION' ? (
+                        <span className="inline-flex items-center gap-1.5 text-amber-400 font-semibold">
+                          <Lock className="w-3.5 h-3.5" />
+                          <span>Permanent</span>
+                        </span>
+                      ) : entry.outcome === 'SCHEDULED' ? (
+                        <span className="inline-flex items-center gap-1.5 text-sky-400 font-semibold">
+                          <Clock className="w-3.5 h-3.5" />
+                          <span>Retained</span>
                         </span>
                       ) : (
                         <span className="inline-flex items-center gap-1.5 text-emerald-400 font-semibold">
                           <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span>Permitted</span>
+                          <span>Purge Permitted</span>
                         </span>
                       )}
                     </td>
@@ -984,6 +1271,146 @@ export const LegalHoldManager: React.FC<Props> = ({ trustId }) => {
                     </td>
                   </tr>
                 ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Document Retention Registry Table */}
+      <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
+        <div className="px-6 py-4 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+          <div>
+            <h2 className="text-base font-bold text-white flex items-center gap-2">
+              <CalendarClock className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>Document Retention Registry (`scheduled_deletion_date`)</span>
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Automated lifecycle rules compute `scheduled_deletion_date` per document class while active legal holds enforce immediate deletion overrides.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {registryEntries.length === 0 && user && (
+              <button
+                onClick={handleSeedRegistry}
+                className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold rounded-lg cursor-pointer whitespace-nowrap shrink-0"
+              >
+                Initialize Registry
+              </button>
+            )}
+            <button
+              onClick={() => setShowRegisterDocModal(true)}
+              className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold rounded-lg cursor-pointer whitespace-nowrap shrink-0"
+            >
+              Add Registry Document
+            </button>
+          </div>
+        </div>
+
+        {loadingRegistry ? (
+          <div className="p-6 space-y-3">
+            {[1, 2, 3].map(row => (
+              <div key={row} className="h-10 bg-slate-800/60 rounded-lg animate-pulse" />
+            ))}
+          </div>
+        ) : registryEntries.length === 0 ? (
+          <div className="p-10 text-center space-y-3">
+            <Database className="w-7 h-7 text-slate-600 mx-auto" />
+            <div className="text-sm font-semibold text-white">
+              No documents registered in Firestore retention registry yet
+            </div>
+            <p className="text-xs text-slate-400 max-w-md mx-auto">
+              Initialize the baseline fiduciary document registry or register a document to track `scheduled_deletion_date` and legal hold overrides.
+            </p>
+            <div className="flex justify-center gap-3 pt-1">
+              {user && (
+                <button
+                  onClick={handleSeedRegistry}
+                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold rounded-lg cursor-pointer whitespace-nowrap"
+                >
+                  Initialize Registry
+                </button>
+              )}
+              <button
+                onClick={() => setShowRegisterDocModal(true)}
+                className="px-4 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold rounded-lg cursor-pointer whitespace-nowrap"
+              >
+                Register Document
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="bg-slate-950/60 border-b border-slate-800 text-xs text-slate-400">
+                  <th className="py-3 px-4 font-medium">Document &amp; ID</th>
+                  <th className="py-3 px-4 font-medium">Classification</th>
+                  <th className="py-3 px-4 font-medium">Policy Code</th>
+                  <th className="py-3 px-4 font-medium">Effective Date</th>
+                  <th className="py-3 px-4 font-medium">scheduled_deletion_date</th>
+                  <th className="py-3 px-4 font-medium">Hold Override</th>
+                  <th className="py-3 px-4 font-medium text-right">Disposition</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800 text-xs">
+                {registryEntries.map(entry => {
+                  const disposition = RetentionPolicyEngine.evaluateDisposition(
+                    entry,
+                    holds,
+                    simulationDate
+                  );
+                  return (
+                    <tr key={entry.id} className="hover:bg-slate-800/40 transition-colors">
+                      <td className="py-3 px-4">
+                        <div className="font-semibold text-white text-sm">{entry.title}</div>
+                        <div className="font-mono text-slate-400 tabular-nums">{entry.document_id}</div>
+                      </td>
+                      <td className="py-3 px-4 text-slate-300 whitespace-nowrap">
+                        {entry.document_type}
+                      </td>
+                      <td className="py-3 px-4 font-mono text-amber-300 whitespace-nowrap">
+                        {entry.policy_code}
+                      </td>
+                      <td className="py-3 px-4 font-mono tabular-nums text-slate-300 whitespace-nowrap">
+                        {entry.effective_date}
+                      </td>
+                      <td className="py-3 px-4 font-mono tabular-nums whitespace-nowrap">
+                        {entry.scheduled_deletion_date ? (
+                          <span className="text-slate-100 font-semibold">
+                            {entry.scheduled_deletion_date}
+                          </span>
+                        ) : (
+                          <span className="text-amber-400 font-semibold">NULL (Permanent)</span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 whitespace-nowrap">
+                        {entry.legal_hold_override ? (
+                          <span className="inline-flex items-center gap-1.5 font-semibold text-rose-400">
+                            <Lock className="w-3.5 h-3.5 shrink-0" />
+                            <span>HOLD OVERRIDE ({entry.blocking_hold_ids.join(', ')})</span>
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">Nominal (No Hold)</span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-right font-semibold whitespace-nowrap">
+                        {disposition.outcome === 'BLOCKED_BY_LEGAL_HOLD' && (
+                          <span className="text-rose-400">Blocked</span>
+                        )}
+                        {disposition.outcome === 'PERMANENT_RETENTION' && (
+                          <span className="text-amber-400">Permanent</span>
+                        )}
+                        {disposition.outcome === 'SCHEDULED' && (
+                          <span className="text-sky-400">Retained</span>
+                        )}
+                        {disposition.outcome === 'ELIGIBLE_FOR_PURGE' && (
+                          <span className="text-emerald-400">Eligible</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -1264,6 +1691,180 @@ export const LegalHoldManager: React.FC<Props> = ({ trustId }) => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Register Document in Retention Registry Modal */}
+      {showRegisterDocModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-4">
+          <div className="bg-slate-900 border border-slate-800 rounded-xl w-full max-w-md shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800">
+              <h3 className="text-base font-bold text-white">Register Document Lifecycle</h3>
+              <button
+                onClick={() => setShowRegisterDocModal(false)}
+                className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800 cursor-pointer"
+                aria-label="Close register document modal"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleRegisterDocument} className="p-6 space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">
+                  Document Identifier
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g. TAX-2026-1041"
+                  value={newRegDocId}
+                  onChange={e => setNewRegDocId(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white font-mono placeholder-slate-500 focus:outline-none focus:border-amber-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-300 mb-1">
+                  Document Title
+                </label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g. FY2026 Form 1041 Schedule K-1"
+                  value={newRegTitle}
+                  onChange={e => setNewRegTitle(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1">
+                    Document Type
+                  </label>
+                  <select
+                    value={newRegDocType}
+                    onChange={e => setNewRegDocType(e.target.value as RetentionDocumentType)}
+                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-amber-500"
+                  >
+                    {(Object.keys(DOC_TYPE_LABELS) as RetentionDocumentType[]).map(dt => (
+                      <option key={dt} value={dt}>
+                        {DOC_TYPE_LABELS[dt]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-slate-300 mb-1">
+                    Effective Date
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={newRegEffectiveDate}
+                    onChange={e => setNewRegEffectiveDate(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white font-mono tabular-nums focus:outline-none focus:border-amber-500"
+                  />
+                </div>
+              </div>
+
+              <div className="bg-slate-950 border border-slate-800 rounded-lg p-3 text-xs space-y-1">
+                <div className="flex justify-between text-slate-400">
+                  <span>Assigned Policy:</span>
+                  <span className="font-mono text-amber-300">
+                    {RetentionPolicyEngine.getRule(newRegDocType).policyCode}
+                  </span>
+                </div>
+                <div className="flex justify-between text-slate-400">
+                  <span>Computed scheduled_deletion_date:</span>
+                  <span className="font-mono text-white tabular-nums">
+                    {(() => {
+                      try {
+                        return (
+                          RetentionPolicyEngine.calculateScheduledDeletionDate(
+                            newRegDocType,
+                            newRegEffectiveDate
+                          ) ?? 'NULL (Permanent)'
+                        );
+                      } catch {
+                        return 'Invalid Date';
+                      }
+                    })()}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-3 border-t border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setShowRegisterDocModal(false)}
+                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold rounded-lg cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold rounded-lg cursor-pointer"
+                >
+                  Save to Registry
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Retention Lifecycle Rules Reference Modal */}
+      {showRulesModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-4">
+          <div className="bg-slate-900 border border-slate-800 rounded-xl w-full max-w-2xl shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800">
+              <h3 className="text-base font-bold text-white">
+                Retention Policy Engine — Statutory Lifecycle Rules
+              </h3>
+              <button
+                onClick={() => setShowRulesModal(false)}
+                className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800 cursor-pointer"
+                aria-label="Close rules modal"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-6 space-y-3 max-h-[75vh] overflow-y-auto">
+              {RetentionPolicyEngine.listRules().map(rule => (
+                <div
+                  key={rule.policyCode}
+                  className="bg-slate-950 border border-slate-800 rounded-lg p-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs"
+                >
+                  <div className="space-y-0.5">
+                    <div className="font-semibold text-white flex items-center gap-2">
+                      <span className="font-mono text-amber-300">{rule.policyCode}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{rule.label}</span>
+                    </div>
+                    <div className="text-slate-400">{rule.statutoryBasis}</div>
+                  </div>
+                  <div className="font-mono text-slate-300 whitespace-nowrap">
+                    {rule.isPermanent
+                      ? 'Permanent (NULL)'
+                      : rule.retentionYears
+                        ? `+${rule.retentionYears} Years`
+                        : `+${rule.retentionDays} Days`}
+                  </div>
+                </div>
+              ))}
+              <div className="flex justify-end pt-2">
+                <button
+                  onClick={() => setShowRulesModal(false)}
+                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

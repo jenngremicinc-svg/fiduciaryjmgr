@@ -389,6 +389,96 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "RetentionRegistryDocument": {
+      "title": "RetentionRegistryDocument",
+      "description": "Database registry record tracking document lifecycle rule, scheduled_deletion_date, and legal hold override status.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "document_id": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "document_type": {
+          "type": "string",
+          "enum": [
+            "TRUST_INSTRUMENT",
+            "TAX_RECORD",
+            "LEDGER_JOURNAL",
+            "EVIDENCE_VAULT",
+            "BENEFICIARY_NOTICE",
+            "AUDIT_TRAIL",
+            "DRAFT_INSTRUMENT"
+          ]
+        },
+        "retention_domain": {
+          "type": "string",
+          "enum": [
+            "TRUST_INSTRUMENT",
+            "LEDGER_JOURNALS",
+            "EVIDENCE_VAULT",
+            "BENEFICIARY_NOTICES",
+            "AUDIT_TRAIL"
+          ]
+        },
+        "policy_code": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 32
+        },
+        "effective_date": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "scheduled_deletion_date": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "legal_hold_override": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "document_id",
+        "title",
+        "document_type",
+        "retention_domain",
+        "policy_code",
+        "effective_date",
+        "legal_hold_override",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -415,6 +505,10 @@
     "/manifestReviews/{reviewId}": {
       "schema": { "$ref": "#/entities/ManifestReview" },
       "description": "Component manifest triage and remediation status owned by an authenticated fiduciary user."
+    },
+    "/retentionRegistry/{docId}": {
+      "schema": { "$ref": "#/entities/RetentionRegistryDocument" },
+      "description": "FND-15 document retention registry entries with scheduled_deletion_date and legal hold override status."
     }
   }
 }
