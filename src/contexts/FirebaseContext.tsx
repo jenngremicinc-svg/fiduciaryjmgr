@@ -77,6 +77,17 @@ async function syncUserProfile(firebaseUser: User) {
       handleFirestoreError(error, OperationType.WRITE, `users/${firebaseUser.uid}/private/contact`);
     }
   }
+
+  try {
+    const idToken = await firebaseUser.getIdToken();
+    await fetch('/api/me', {
+      headers: {
+        Authorization: `Bearer ${idToken}`
+      }
+    });
+  } catch (err) {
+    console.error('Failed to synchronize user with backend:', err);
+  }
 }
 
 export const FirebaseProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {

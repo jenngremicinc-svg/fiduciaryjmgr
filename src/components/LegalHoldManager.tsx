@@ -640,6 +640,24 @@ export const LegalHoldManager: React.FC<Props> = ({ trustId }) => {
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp()
         });
+        const idToken = await user.getIdToken();
+        void fetch('/api/retention-registry', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`
+          },
+          body: JSON.stringify({
+            documentId: built.document_id,
+            title: built.title,
+            documentType: built.document_type,
+            retentionDomain: built.retention_domain,
+            policyCode: built.policy_code,
+            effectiveDate: built.effective_date,
+            scheduledDeletionDate: built.scheduled_deletion_date,
+            legalHoldOverride: built.legal_hold_override
+          })
+        }).catch(err => console.error('Cloud SQL registry sync failed:', err));
       } catch (error) {
         handleFirestoreError(error, OperationType.CREATE, `retentionRegistry/${safeId}`);
       }

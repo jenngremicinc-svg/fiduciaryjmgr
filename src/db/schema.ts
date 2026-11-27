@@ -2,8 +2,134 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * DBF-INS-58 FND-02 & FND-05 Core Financial Ledger Database Schema & Fixed-Point Invariants
+ * DBF-INS-58 FND-02 & FND-05 Core Financial Ledger Database Schema,
+ * Drizzle ORM PostgreSQL Tables, & Fixed-Point Invariants
  */
+
+import { relations } from 'drizzle-orm';
+import {
+  boolean,
+  integer,
+  pgTable,
+  serial,
+  text,
+  timestamp
+} from 'drizzle-orm/pg-core';
+
+// ---------------------------------------------------------------------------
+// Drizzle ORM PostgreSQL Schema (Managed by drizzle-kit in Cloud SQL)
+// ---------------------------------------------------------------------------
+
+export const users = pgTable('users', {
+  id: serial('id').primaryKey(),
+  uid: text('uid').notNull().unique(),
+  email: text('email').notNull(),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const retentionRegistry = pgTable('retention_registry', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id')
+    .references(() => users.id)
+    .notNull(),
+  documentId: text('document_id').notNull(),
+  title: text('title').notNull(),
+  documentType: text('document_type').notNull(),
+  retentionDomain: text('retention_domain').notNull(),
+  policyCode: text('policy_code').notNull(),
+  effectiveDate: text('effective_date').notNull(),
+  scheduledDeletionDate: text('scheduled_deletion_date'),
+  legalHoldOverride: boolean('legal_hold_override').notNull().default(false),
+  createdAt: timestamp('created_at').defaultNow(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const legalHolds = pgTable('legal_holds', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id')
+    .references(() => users.id)
+    .notNull(),
+  holdCode: text('hold_code').notNull().unique(),
+  matterTitle: text('matter_title').notNull(),
+  caseReference: text('case_reference').notNull(),
+  triggerType: text('trigger_type').notNull(),
+  custodian: text('custodian').notNull(),
+  issuingAuthority: text('issuing_authority').notNull(),
+  status: text('status').notNull().default('ACTIVE'),
+  effectiveAt: text('effective_at').notNull(),
+  reviewDate: text('review_date').notNull(),
+  releasedAt: text('released_at'),
+  releaseAuthorizationRef: text('release_authorization_ref'),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const accountingPeriods = pgTable('accounting_periods', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id')
+    .references(() => users.id)
+    .notNull(),
+  periodCode: text('period_code').notNull(),
+  fiscalYear: integer('fiscal_year').notNull(),
+  state: text('state').notNull().default('OPEN'),
+  startDate: text('start_date').notNull(),
+  endDate: text('end_date').notNull(),
+  reopenJustification: text('reopen_justification'),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const ledgerEntries = pgTable('ledger_entries', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id')
+    .references(() => users.id)
+    .notNull(),
+  entryNumber: text('entry_number').notNull(),
+  description: text('description').notNull(),
+  currency: text('currency').notNull().default('USD'),
+  status: text('status').notNull().default('pending_approval'),
+  idempotencyKey: text('idempotency_key').notNull().unique(),
+  payloadHash: text('payload_hash').notNull(),
+  entryHash: text('entry_hash').notNull(),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const usersRelations = relations(users, ({ many }) => ({
+  retentionRegistry: many(retentionRegistry),
+  legalHolds: many(legalHolds),
+  accountingPeriods: many(accountingPeriods),
+  ledgerEntries: many(ledgerEntries),
+}));
+
+export const retentionRegistryRelations = relations(retentionRegistry, ({ one }) => ({
+  owner: one(users, {
+    fields: [retentionRegistry.userId],
+    references: [users.id],
+  }),
+}));
+
+export const legalHoldsRelations = relations(legalHolds, ({ one }) => ({
+  owner: one(users, {
+    fields: [legalHolds.userId],
+    references: [users.id],
+  }),
+}));
+
+export const accountingPeriodsRelations = relations(accountingPeriods, ({ one }) => ({
+  owner: one(users, {
+    fields: [accountingPeriods.userId],
+    references: [users.id],
+  }),
+}));
+
+export const ledgerEntriesRelations = relations(ledgerEntries, ({ one }) => ({
+  owner: one(users, {
+    fields: [ledgerEntries.userId],
+    references: [users.id],
+  }),
+}));
+
+// ---------------------------------------------------------------------------
+// Fixed-Point Accounting Invariants & DDL Specifications
+// ---------------------------------------------------------------------------
 
 export const MINOR_UNIT_SCALE = 10000; // 4 decimal places (NUMERIC(18, 4))
 
