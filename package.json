@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test tests/fnd_baseline.test.ts tests/retention_policy.test.ts"
+    "test": "tsx --test tests/fnd_baseline.test.ts tests/retention_policy.test.ts tests/p0_security_routes.test.ts"
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",

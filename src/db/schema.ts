@@ -8,6 +8,7 @@
 
 import { relations } from 'drizzle-orm';
 import {
+  bigint,
   boolean,
   integer,
   pgTable,
@@ -24,6 +25,22 @@ export const users = pgTable('users', {
   id: serial('id').primaryKey(),
   uid: text('uid').notNull().unique(),
   email: text('email').notNull(),
+  role: text('role').notNull().default('FIDUCIARY_OPERATOR'),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const ledgerAccounts = pgTable('ledger_accounts', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id')
+    .references(() => users.id)
+    .notNull(),
+  tenantId: text('tenant_id').notNull(),
+  accountNumber: text('account_number').notNull(),
+  name: text('name').notNull(),
+  type: text('type').notNull(),
+  currency: text('currency').notNull().default('USD'),
+  isControlAccount: boolean('is_control_account').notNull().default(false),
+  status: text('status').notNull().default('active'),
   createdAt: timestamp('created_at').defaultNow(),
 });
 
@@ -82,21 +99,68 @@ export const ledgerEntries = pgTable('ledger_entries', {
   userId: integer('user_id')
     .references(() => users.id)
     .notNull(),
+  tenantId: text('tenant_id').notNull(),
   entryNumber: text('entry_number').notNull(),
   description: text('description').notNull(),
   currency: text('currency').notNull().default('USD'),
   status: text('status').notNull().default('pending_approval'),
+  actorId: text('actor_id').notNull(),
+  approvedBy: text('approved_by'),
+  postedAt: timestamp('posted_at'),
+  reversedByEntryId: integer('reversed_by_entry_id'),
+  reversalReason: text('reversal_reason'),
   idempotencyKey: text('idempotency_key').notNull().unique(),
   payloadHash: text('payload_hash').notNull(),
   entryHash: text('entry_hash').notNull(),
   createdAt: timestamp('created_at').defaultNow(),
 });
 
+export const journalLines = pgTable('journal_lines', {
+  id: serial('id').primaryKey(),
+  journalId: integer('journal_id')
+    .references(() => ledgerEntries.id, { onDelete: 'restrict' })
+    .notNull(),
+  userId: integer('user_id')
+    .references(() => users.id)
+    .notNull(),
+  tenantId: text('tenant_id').notNull(),
+  accountNumber: text('account_number').notNull(),
+  debitMinor: bigint('debit_minor', { mode: 'number' }).notNull().default(0),
+  creditMinor: bigint('credit_minor', { mode: 'number' }).notNull().default(0),
+});
+
+export const fiduciaryAuditLogs = pgTable('fiduciary_audit_logs', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id')
+    .references(() => users.id)
+    .notNull(),
+  trustId: text('trust_id').notNull(),
+  sequenceNumber: integer('sequence_number').notNull(),
+  actorId: text('actor_id').notNull(),
+  actorName: text('actor_name').notNull(),
+  action: text('action').notNull(),
+  ipAddress: text('ip_address').notNull(),
+  metadataJson: text('metadata_json').notNull(),
+  previousHash: text('previous_hash').notNull(),
+  currentHash: text('current_hash').notNull(),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
 export const usersRelations = relations(users, ({ many }) => ({
+  ledgerAccounts: many(ledgerAccounts),
   retentionRegistry: many(retentionRegistry),
   legalHolds: many(legalHolds),
   accountingPeriods: many(accountingPeriods),
   ledgerEntries: many(ledgerEntries),
+  journalLines: many(journalLines),
+  fiduciaryAuditLogs: many(fiduciaryAuditLogs),
+}));
+
+export const ledgerAccountsRelations = relations(ledgerAccounts, ({ one }) => ({
+  owner: one(users, {
+    fields: [ledgerAccounts.userId],
+    references: [users.id],
+  }),
 }));
 
 export const retentionRegistryRelations = relations(retentionRegistry, ({ one }) => ({
@@ -120,9 +184,28 @@ export const accountingPeriodsRelations = relations(accountingPeriods, ({ one })
   }),
 }));
 
-export const ledgerEntriesRelations = relations(ledgerEntries, ({ one }) => ({
+export const ledgerEntriesRelations = relations(ledgerEntries, ({ one, many }) => ({
   owner: one(users, {
     fields: [ledgerEntries.userId],
+    references: [users.id],
+  }),
+  lines: many(journalLines),
+}));
+
+export const journalLinesRelations = relations(journalLines, ({ one }) => ({
+  journal: one(ledgerEntries, {
+    fields: [journalLines.journalId],
+    references: [ledgerEntries.id],
+  }),
+  owner: one(users, {
+    fields: [journalLines.userId],
+    references: [users.id],
+  }),
+}));
+
+export const fiduciaryAuditLogsRelations = relations(fiduciaryAuditLogs, ({ one }) => ({
+  owner: one(users, {
+    fields: [fiduciaryAuditLogs.userId],
     references: [users.id],
   }),
 }));

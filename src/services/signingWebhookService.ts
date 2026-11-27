@@ -97,19 +97,32 @@ export class SigningWebhookService {
     return constantTimeEqualHex(expectedSignature, providedSignature.trim());
   }
 
+  public static async verifyRawWebhook(
+    rawBody: string,
+    providedSignature: string,
+    secretOverride?: string
+  ): Promise<boolean> {
+    if (!providedSignature || !providedSignature.trim()) {
+      return false;
+    }
+    const expectedSignature = await this.generateSignature(rawBody, secretOverride);
+    return constantTimeEqualHex(expectedSignature, providedSignature.trim());
+  }
+
   /**
-   * Processes a verified signing event with replay deduplication.
+   * Processes a verified signing event with mandatory HMAC verification and replay deduplication.
    */
   public static async processSigningEvent(
     payload: WebhookEventPayload,
     onExecutionCompleted: (executionDate: string) => void,
     providedSignature?: string
   ): Promise<{ success: boolean; message: string }> {
-    if (providedSignature !== undefined) {
-      const valid = await this.verifyWebhook(payload, providedSignature);
-      if (!valid) {
-        throw new Error('E-signature webhook HMAC verification failed.');
-      }
+    if (!providedSignature || !providedSignature.trim()) {
+      throw new Error('E-signature webhook HMAC signature is required.');
+    }
+    const valid = await this.verifyWebhook(payload, providedSignature);
+    if (!valid) {
+      throw new Error('E-signature webhook HMAC verification failed.');
     }
 
     const fingerprint = `${payload.envelopeId}::${payload.event}::${payload.timestamp}`;

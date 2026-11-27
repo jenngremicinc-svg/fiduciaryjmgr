@@ -112,6 +112,43 @@ export class StripeWebhookController {
     return this.dispatchEvent(event);
   }
 
+  public static async processRawVerifiedBillingEvent(
+    rawBody: string,
+    providedSignature: string
+  ): Promise<{
+    success: boolean;
+    message: string;
+    unlockedTrustId?: string;
+  }> {
+    if (!providedSignature || !providedSignature.trim()) {
+      throw new Error('Stripe webhook signature header is required.');
+    }
+    const secret = this.resolveSecret();
+    const expectedSignature = await this.computeHmacSignature(rawBody, secret);
+    if (!constantTimeEqualHex(expectedSignature, providedSignature.trim())) {
+      throw new Error('Stripe webhook signature verification failed.');
+    }
+
+    const event = JSON.parse(rawBody) as StripeEventPayload;
+    if (!event || !event.id || !event.type) {
+      throw new Error('Malformed Stripe event payload.');
+    }
+
+    if (typeof event.created === 'number') {
+      const ageSeconds = Math.abs(Math.floor(Date.now() / 1000) - event.created);
+      if (ageSeconds > this.MAX_EVENT_AGE_SECONDS) {
+        throw new Error('Stripe webhook event timestamp outside allowed replay window.');
+      }
+    }
+
+    if (this.processedEventIds.has(event.id)) {
+      throw new Error(`Replay rejected: Stripe event ${event.id} has already been processed.`);
+    }
+    this.processedEventIds.add(event.id);
+
+    return this.dispatchEvent(event);
+  }
+
   /**
    * Compatibility helper for interactive sandbox simulation; requires an explicit
    * verified signature generated via computeHmacSignature.

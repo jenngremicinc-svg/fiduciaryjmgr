@@ -22,7 +22,26 @@ export interface VelocityAccessLog {
 }
 
 export class IdentityVelocityEngine {
-  private static pepperedSalt = 'immutable_fiduciary_salt_token_2026';
+  private static ephemeralRuntimePepper: string | null = null;
+
+  private static resolvePepperSecret(): string {
+    const envPepper =
+      typeof process !== 'undefined' && process.env
+        ? process.env.IDENTITY_PEPPER_SECRET
+        : undefined;
+    if (envPepper && envPepper.trim().length >= 16) {
+      return envPepper;
+    }
+    if (!this.ephemeralRuntimePepper) {
+      const bytes = new Uint8Array(32);
+      crypto.getRandomValues(bytes);
+      this.ephemeralRuntimePepper = Array.from(bytes)
+        .map(b => b.toString(16).padStart(2, '0'))
+        .join('');
+    }
+    return this.ephemeralRuntimePepper;
+  }
+
   private static accessHistory: VelocityAccessLog[] = [
     {
       id: 'vel-01',
@@ -42,7 +61,7 @@ export class IdentityVelocityEngine {
    */
   public static async generateIdentityFingerprint(ssn: string, dob: string): Promise<string> {
     const encoder = new TextEncoder();
-    const keyData = encoder.encode(this.pepperedSalt);
+    const keyData = encoder.encode(this.resolvePepperSecret());
     const cryptoKey = await crypto.subtle.importKey(
       'raw',
       keyData,
