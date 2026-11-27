@@ -17,7 +17,8 @@ import { drizzle } from 'drizzle-orm/pglite';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import * as schema from '../src/db/schema.ts';
 import { MAX_SAFE_MONETARY_AMOUNT, toMinorUnits } from '../src/db/schema.ts';
-import { createAuthorityRepository } from '../src/db/users.ts';
+import { createUserRepository } from '../src/db/users.ts';
+import { createRolesRepository } from '../src/db/rolesRepository.ts';
 import { createAuditRepository } from '../src/db/auditRepository.ts';
 import {
   createLedgerRepository,
@@ -36,6 +37,7 @@ async function createTestPgEnvironment() {
       uid TEXT NOT NULL UNIQUE,
       email TEXT NOT NULL,
       role TEXT NOT NULL DEFAULT 'AUDITOR_READONLY',
+      status TEXT NOT NULL DEFAULT 'ACTIVE',
       created_at TIMESTAMP DEFAULT NOW()
     );
 
@@ -257,6 +259,15 @@ test('P0-01: Legacy in-memory LedgerService fails closed in production server ru
         }),
       LedgerStateError
     );
+
+    assert.throws(
+      () => LedgerService.getJournalEntry('je-1', 'tenant-prod'),
+      LedgerStateError
+    );
+    assert.throws(
+      () => LedgerService.listJournalEntries('tenant-prod'),
+      LedgerStateError
+    );
   } finally {
     if (prevSqlHost === undefined) delete process.env.SQL_HOST;
     else process.env.SQL_HOST = prevSqlHost;
@@ -396,7 +407,7 @@ test('P0-02: Zero hardcoded admin email, server-controlled one-time bootstrap, r
 
 test('P0-03: Strict tenant isolation rejects cross-tenant reads, mutations, approvals, and audit access', async () => {
   await withPgTestServer(async ({ baseUrl, pgDb }) => {
-    const authority = createAuthorityRepository(pgDb);
+    const rolesRepo = createRolesRepository(pgDb);
     const ledgerRepo = createLedgerRepository(pgDb);
 
     // Bootstrap & seed tenant-alpha and tenant-beta separately
@@ -415,7 +426,7 @@ test('P0-03: Strict tenant isolation rejects cross-tenant reads, mutations, appr
       });
       assert.equal(boot.status, 201);
 
-      await authority.grantOrUpdateTenantRole({
+      await rolesRepo.grantOrUpdateTenantRole({
         actorUid: tenant === 'tenant-alpha' ? 'uid-admin-a' : 'uid-admin-b',
         actorEmail: tenant === 'tenant-alpha' ? 'admin.a@trust.test' : 'admin.b@trust.test',
         tenantId: tenant,
@@ -425,7 +436,7 @@ test('P0-03: Strict tenant isolation rejects cross-tenant reads, mutations, appr
         reason: 'Seed tenant operator',
         ipAddress: '127.0.0.1',
       });
-      await authority.grantOrUpdateTenantRole({
+      await rolesRepo.grantOrUpdateTenantRole({
         actorUid: tenant === 'tenant-alpha' ? 'uid-admin-a' : 'uid-admin-b',
         actorEmail: tenant === 'tenant-alpha' ? 'admin.a@trust.test' : 'admin.b@trust.test',
         tenantId: tenant,
@@ -546,7 +557,7 @@ test('P0-03: Strict tenant isolation rejects cross-tenant reads, mutations, appr
 
 test('P0-04: Precision bounds, frozen account guard, concurrent idempotency & conflict detection', async () => {
   await withPgTestServer(async ({ baseUrl, pgDb }) => {
-    const authority = createAuthorityRepository(pgDb);
+    const rolesRepo = createRolesRepository(pgDb);
 
     await fetch(`${baseUrl}/api/auth/bootstrap-admin`, {
       method: 'POST',
@@ -557,16 +568,15 @@ test('P0-04: Precision bounds, frozen account guard, concurrent idempotency & co
       },
       body: JSON.stringify({ bootstrapToken: 'bootstrap_secret_token_32chars_min!' }),
     });
-    await authority.grantOrUpdateTenantRole({
-      actorUid: 'uid-op-a',
-      actorEmail: 'op.a@trust.test',
+    await rolesRepo.grantOrUpdateTenantRole({
+      actorUid: 'uid-admin-a',
+      actorEmail: 'admin.a@trust.test',
       tenantId: 'tenant-alpha',
       targetUid: 'uid-op-a',
       targetEmail: 'op.a@trust.test',
       newRole: 'FIDUCIARY_OPERATOR',
       reason: 'Operator setup',
       ipAddress: '127.0.0.1',
-      actorClaimedAdmin: true,
     });
 
     // Precision policy unit boundary checks
@@ -706,9 +716,9 @@ test('P0-04: Precision bounds, frozen account guard, concurrent idempotency & co
 test('P0-05: Append-only audit chain preserves concurrent sequence order, blocks DB mutation, and detects tampering', async () => {
   const { client, pgDb } = await createTestPgEnvironment();
   try {
-    const authority = createAuthorityRepository(pgDb);
+    const userRepo = createUserRepository(pgDb);
     const auditRepo = createAuditRepository(pgDb);
-    const owner = await authority.getOrCreateUser('uid-audit-actor', 'audit@trust.test');
+    const owner = await userRepo.getOrCreateUser('uid-audit-actor', 'audit@trust.test');
 
     // 1. Concurrent appends serialize strictly via pg_advisory_xact_lock + uk_audit_trust_seq
     await Promise.all(
@@ -762,4 +772,409 @@ test('P0-05: Append-only audit chain preserves concurrent sequence order, blocks
   } finally {
     await client.close();
   }
+});
+
+test('P0-A2: Role capability matrix, reversal preservation, atomic transaction rollback, and durable rejection audit survival', async () => {
+  await withPgTestServer(async ({ baseUrl, client, pgDb }) => {
+    const rolesRepo = createRolesRepository(pgDb);
+    const auditRepo = createAuditRepository(pgDb);
+
+    await fetch(`${baseUrl}/api/auth/bootstrap-admin`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer token-admin-alpha',
+        'Content-Type': 'application/json',
+        'x-tenant-id': 'tenant-alpha',
+      },
+      body: JSON.stringify({ bootstrapToken: 'bootstrap_secret_token_32chars_min!' }),
+    });
+
+    await rolesRepo.grantOrUpdateTenantRole({
+      actorUid: 'uid-admin-a',
+      actorEmail: 'admin.a@trust.test',
+      tenantId: 'tenant-alpha',
+      targetUid: 'uid-op-a',
+      targetEmail: 'op.a@trust.test',
+      newRole: 'FIDUCIARY_OPERATOR',
+      reason: 'Operator setup',
+      ipAddress: '127.0.0.1',
+    });
+    await rolesRepo.grantOrUpdateTenantRole({
+      actorUid: 'uid-admin-a',
+      actorEmail: 'admin.a@trust.test',
+      tenantId: 'tenant-alpha',
+      targetUid: 'uid-appr-a',
+      targetEmail: 'appr.a@trust.test',
+      newRole: 'FIDUCIARY_APPROVER',
+      reason: 'Approver setup',
+      ipAddress: '127.0.0.1',
+    });
+    await rolesRepo.grantOrUpdateTenantRole({
+      actorUid: 'uid-admin-a',
+      actorEmail: 'admin.a@trust.test',
+      tenantId: 'tenant-alpha',
+      targetUid: 'uid-ro-a',
+      targetEmail: 'ro.a@trust.test',
+      newRole: 'AUDITOR_READONLY',
+      reason: 'Readonly auditor setup',
+      ipAddress: '127.0.0.1',
+    });
+
+    const entryPayload = {
+      entryNumber: 'JE-LIFE-100',
+      description: 'Trust principal distribution',
+      currency: 'USD',
+      idempotencyKey: 'idem-life-100',
+      lines: [
+        { accountNumber: '1010', debit: 3250.75, credit: 0 },
+        { accountNumber: '3010', debit: 0, credit: 3250.75 },
+      ],
+    };
+
+    // 1. AUDITOR_READONLY and FIDUCIARY_APPROVER cannot submit (403)
+    for (const deniedSubmitToken of ['token-ro-alpha', 'token-appr-alpha']) {
+      const res = await fetch(`${baseUrl}/api/ledger/entries`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${deniedSubmitToken}`,
+          'Content-Type': 'application/json',
+          'x-tenant-id': 'tenant-alpha',
+        },
+        body: JSON.stringify(entryPayload),
+      });
+      assert.equal(res.status, 403);
+    }
+
+    // 2. Unbalanced journal rejected (400)
+    const unbalancedRes = await fetch(`${baseUrl}/api/ledger/entries`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer token-op-alpha',
+        'Content-Type': 'application/json',
+        'x-tenant-id': 'tenant-alpha',
+      },
+      body: JSON.stringify({
+        ...entryPayload,
+        entryNumber: 'JE-UNBAL-1',
+        idempotencyKey: 'idem-unbal-1',
+        lines: [
+          { accountNumber: '1010', debit: 100, credit: 0 },
+          { accountNumber: '3010', debit: 0, credit: 99 },
+        ],
+      }),
+    });
+    assert.equal(unbalancedRes.status, 400);
+
+    // 3. Operator submits balanced entry (201), cannot approve or reverse (403)
+    const submitRes = await fetch(`${baseUrl}/api/ledger/entries`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer token-op-alpha',
+        'Content-Type': 'application/json',
+        'x-tenant-id': 'tenant-alpha',
+      },
+      body: JSON.stringify(entryPayload),
+    });
+    assert.equal(submitRes.status, 201);
+    const { entry: pendingEntry } = (await submitRes.json()) as { entry: { id: number } };
+
+    for (const deniedApproveToken of ['token-op-alpha', 'token-ro-alpha']) {
+      const denyApprove = await fetch(`${baseUrl}/api/ledger/entries/${pendingEntry.id}/approve`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${deniedApproveToken}`,
+          'x-tenant-id': 'tenant-alpha',
+        },
+      });
+      assert.equal(denyApprove.status, 403);
+    }
+
+    // 4. Approver posts & reverses entry, preserving original row & lines
+    const approveRes = await fetch(`${baseUrl}/api/ledger/entries/${pendingEntry.id}/approve`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer token-appr-alpha',
+        'x-tenant-id': 'tenant-alpha',
+      },
+    });
+    assert.equal(approveRes.status, 200);
+
+    const reverseRes = await fetch(`${baseUrl}/api/ledger/entries/${pendingEntry.id}/reverse`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer token-appr-alpha',
+        'Content-Type': 'application/json',
+        'x-tenant-id': 'tenant-alpha',
+      },
+      body: JSON.stringify({ reason: 'Correcting misclassified trust distribution' }),
+    });
+    assert.equal(reverseRes.status, 200);
+    const reversalBody = (await reverseRes.json()) as {
+      originalEntry: { id: number; status: string; reversedByEntryId: number };
+      reversingEntry: { id: number; status: string; entryNumber: string };
+    };
+    assert.equal(reversalBody.originalEntry.status, 'reversed');
+    assert.equal(reversalBody.originalEntry.reversedByEntryId, reversalBody.reversingEntry.id);
+    assert.equal(reversalBody.reversingEntry.status, 'posted');
+    assert.equal(reversalBody.reversingEntry.entryNumber, 'JE-LIFE-100-REV');
+
+    const origDetail = await fetch(`${baseUrl}/api/ledger/entries/${pendingEntry.id}`, {
+      headers: { Authorization: 'Bearer token-ro-alpha', 'x-tenant-id': 'tenant-alpha' },
+    }).then(r => r.json() as Promise<{ lines: Array<{ accountNumber: string; debit: number; credit: number }> }>);
+    const revDetail = await fetch(`${baseUrl}/api/ledger/entries/${reversalBody.reversingEntry.id}`, {
+      headers: { Authorization: 'Bearer token-ro-alpha', 'x-tenant-id': 'tenant-alpha' },
+    }).then(r => r.json() as Promise<{ lines: Array<{ accountNumber: string; debit: number; credit: number }> }>);
+
+    assert.equal(origDetail.lines[0].debit, 3250.75);
+    assert.equal(origDetail.lines[1].credit, 3250.75);
+    assert.equal(revDetail.lines[0].credit, 3250.75);
+    assert.equal(revDetail.lines[1].debit, 3250.75);
+
+    // Double-reversal rejected with 409
+    const doubleRev = await fetch(`${baseUrl}/api/ledger/entries/${pendingEntry.id}/reverse`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer token-appr-alpha',
+        'Content-Type': 'application/json',
+        'x-tenant-id': 'tenant-alpha',
+      },
+      body: JSON.stringify({ reason: 'Duplicate reversal attempt' }),
+    });
+    assert.equal(doubleRev.status, 409);
+
+    // 5. Mid-transaction DB failure rolls back ledger_entries AND journal_lines completely
+    await client.exec(`
+      CREATE OR REPLACE FUNCTION fail_journal_lines_insert()
+      RETURNS TRIGGER AS $$
+      BEGIN
+        RAISE EXCEPTION 'Simulated mid-transaction journal_lines failure';
+      END;
+      $$ LANGUAGE plpgsql;
+      CREATE TRIGGER trg_fail_journal_lines
+        BEFORE INSERT ON journal_lines
+        FOR EACH ROW
+        EXECUTE FUNCTION fail_journal_lines_insert();
+    `);
+
+    const failedTxRes = await fetch(`${baseUrl}/api/ledger/entries`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer token-op-alpha',
+        'Content-Type': 'application/json',
+        'x-tenant-id': 'tenant-alpha',
+      },
+      body: JSON.stringify({
+        entryNumber: 'JE-ROLLBACK-1',
+        description: 'Must roll back completely on line insert error',
+        currency: 'USD',
+        idempotencyKey: 'idem-rollback-1',
+        lines: [
+          { accountNumber: '1010', debit: 900, credit: 0 },
+          { accountNumber: '3010', debit: 0, credit: 900 },
+        ],
+      }),
+    });
+    assert.equal(failedTxRes.status, 500);
+
+    await client.exec(`DROP TRIGGER trg_fail_journal_lines ON journal_lines;`);
+
+    const rolledBackCount = await client.query<{ cnt: string }>(
+      `SELECT COUNT(*)::text AS cnt FROM ledger_entries WHERE entry_number = 'JE-ROLLBACK-1';`
+    );
+    assert.equal(Number(rolledBackCount.rows[0].cnt), 0, 'Rolled-back header must not persist');
+
+    // 6. Durable rejection & failure audit evidence survived rolled-back transactions & unbroken chain
+    const auditLogs = await auditRepo.listTenantAuditLogs('tenant-alpha');
+    const actions = auditLogs.map(l => l.action);
+    assert.ok(actions.includes('TENANT_ACCESS_DENIED'));
+    assert.ok(actions.includes('LEDGER_ENTRY_REJECTED'));
+    assert.ok(actions.includes('LEDGER_REVERSAL_REJECTED'));
+
+    const rollbackAudit = auditLogs.find(
+      l => l.action === 'LEDGER_ENTRY_REJECTED' && l.metadataJson.includes('JE-ROLLBACK-1')
+    );
+    assert.ok(rollbackAudit, 'Failed transaction audit record must survive ledger rollback');
+
+    const chainVerification = await auditRepo.verifyTenantAuditChain('tenant-alpha');
+    assert.equal(chainVerification.isValid, true);
+  });
+});
+
+test('P0-A2 Auth Controls: blocks claim-based privilege elevation, enforces SoD self-approval block, account suspension, and tenant removal', async () => {
+  await withPgTestServer(async ({ baseUrl, pgDb }) => {
+    const auditRepo = createAuditRepository(pgDb);
+
+    // Bootstrap tenant-alpha admin
+    const bootRes = await fetch(`${baseUrl}/api/auth/bootstrap-admin`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer token-admin-alpha',
+        'Content-Type': 'application/json',
+        'x-tenant-id': 'tenant-alpha',
+      },
+      body: JSON.stringify({ bootstrapToken: 'bootstrap_secret_token_32chars_min!' }),
+    });
+    assert.equal(bootRes.status, 201);
+
+    // 1. User with Firebase custom claim { admin: true } CANNOT bypass tenant_memberships (AUTH-04/05/07)
+    const claimBypassRes = await fetch(`${baseUrl}/api/ledger/entries`, {
+      headers: {
+        Authorization: 'Bearer token-claimed-super',
+        'x-tenant-id': 'tenant-alpha',
+      },
+    });
+    assert.equal(claimBypassRes.status, 403);
+
+    // 2. Self-approval blocked by Separation of Duties even for FIDUCIARY_ADMIN (AUTH-09)
+    const adminSubmitRes = await fetch(`${baseUrl}/api/ledger/entries`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer token-admin-alpha',
+        'Content-Type': 'application/json',
+        'x-tenant-id': 'tenant-alpha',
+      },
+      body: JSON.stringify({
+        entryNumber: 'JE-SOD-1',
+        description: 'Admin submitted entry requiring independent approver',
+        currency: 'USD',
+        idempotencyKey: 'idem-sod-1',
+        lines: [
+          { accountNumber: '1010', debit: 400, credit: 0 },
+          { accountNumber: '3010', debit: 0, credit: 400 },
+        ],
+      }),
+    });
+    assert.equal(adminSubmitRes.status, 201);
+    const { entry: adminEntry } = (await adminSubmitRes.json()) as { entry: { id: number } };
+
+    const selfApproveRes = await fetch(`${baseUrl}/api/ledger/entries/${adminEntry.id}/approve`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer token-admin-alpha',
+        'x-tenant-id': 'tenant-alpha',
+      },
+    });
+    assert.equal(selfApproveRes.status, 403);
+
+    // Independent approver CAN approve admin's entry
+    await fetch(`${baseUrl}/api/auth/roles`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer token-admin-alpha',
+        'Content-Type': 'application/json',
+        'x-tenant-id': 'tenant-alpha',
+      },
+      body: JSON.stringify({
+        targetUid: 'uid-appr-a',
+        targetEmail: 'appr.a@trust.test',
+        role: 'FIDUCIARY_APPROVER',
+        reason: 'Grant independent approver for SoD',
+      }),
+    });
+
+    const indepApproveRes = await fetch(`${baseUrl}/api/ledger/entries/${adminEntry.id}/approve`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer token-appr-alpha',
+        'x-tenant-id': 'tenant-alpha',
+      },
+    });
+    assert.equal(indepApproveRes.status, 200);
+
+    // 3. Account suspension immediately blocks user across /api/me and tenant routes (AUTH-12)
+    await fetch(`${baseUrl}/api/auth/roles`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer token-admin-alpha',
+        'Content-Type': 'application/json',
+        'x-tenant-id': 'tenant-alpha',
+      },
+      body: JSON.stringify({
+        targetUid: 'uid-op-a',
+        targetEmail: 'op.a@trust.test',
+        role: 'FIDUCIARY_OPERATOR',
+        reason: 'Activate operator before suspension test',
+      }),
+    });
+
+    const suspendRes = await fetch(`${baseUrl}/api/auth/users/status`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer token-admin-alpha',
+        'Content-Type': 'application/json',
+        'x-tenant-id': 'tenant-alpha',
+      },
+      body: JSON.stringify({
+        targetUid: 'uid-op-a',
+        status: 'SUSPENDED',
+        reason: 'Temporary compliance hold on operator account',
+      }),
+    });
+    assert.equal(suspendRes.status, 200);
+
+    const suspendedMe = await fetch(`${baseUrl}/api/me`, {
+      headers: { Authorization: 'Bearer token-op-alpha' },
+    });
+    assert.equal(suspendedMe.status, 403);
+
+    const suspendedLedger = await fetch(`${baseUrl}/api/ledger/entries`, {
+      headers: {
+        Authorization: 'Bearer token-op-alpha',
+        'x-tenant-id': 'tenant-alpha',
+      },
+    });
+    assert.equal(suspendedLedger.status, 403);
+
+    // 4. Tenant removal immediately blocks member even after user reactivation (AUTH-12)
+    await fetch(`${baseUrl}/api/auth/users/status`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer token-admin-alpha',
+        'Content-Type': 'application/json',
+        'x-tenant-id': 'tenant-alpha',
+      },
+      body: JSON.stringify({
+        targetUid: 'uid-op-a',
+        status: 'ACTIVE',
+        reason: 'Reactivate account before tenant removal test',
+      }),
+    });
+
+    const removeMemberRes = await fetch(`${baseUrl}/api/auth/roles`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer token-admin-alpha',
+        'Content-Type': 'application/json',
+        'x-tenant-id': 'tenant-alpha',
+      },
+      body: JSON.stringify({
+        targetUid: 'uid-op-a',
+        targetEmail: 'op.a@trust.test',
+        role: 'FIDUCIARY_OPERATOR',
+        status: 'REMOVED',
+        reason: 'Remove user from tenant membership',
+      }),
+    });
+    assert.equal(removeMemberRes.status, 200);
+
+    const removedAccess = await fetch(`${baseUrl}/api/ledger/entries`, {
+      headers: {
+        Authorization: 'Bearer token-op-alpha',
+        'x-tenant-id': 'tenant-alpha',
+      },
+    });
+    assert.equal(removedAccess.status, 403);
+
+    // Verify durable authorization, SoD, suspension & removal audit chain integrity
+    const logs = await auditRepo.listTenantAuditLogs('tenant-alpha');
+    const actions = logs.map(l => l.action);
+    assert.ok(actions.includes('SEPARATION_OF_DUTIES_VIOLATION'));
+    assert.ok(actions.includes('USER_ACCOUNT_SUSPENDED'));
+    assert.ok(actions.includes('TENANT_MEMBER_REMOVED'));
+    assert.ok(actions.includes('TENANT_ACCESS_DENIED'));
+    assert.ok(actions.includes('AUTHORIZATION_GRANTED'));
+
+    const verification = await auditRepo.verifyTenantAuditChain('tenant-alpha');
+    assert.equal(verification.isValid, true);
+  });
 });

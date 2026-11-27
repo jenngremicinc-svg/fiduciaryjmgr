@@ -448,6 +448,7 @@ export class LedgerService {
     entryId: string,
     tenantId?: string
   ): { entry: DbJournalEntry; lines: DbJournalLine[] } | null {
+    this.assertSandboxOnly();
     const entry = this.journalEntries.get(entryId);
     if (!entry) return null;
     if (tenantId && entry.tenantId !== tenantId) {
@@ -461,6 +462,7 @@ export class LedgerService {
    * Lists all journal entries for a tenant.
    */
   public static listJournalEntries(tenantId: string): DbJournalEntry[] {
+    this.assertSandboxOnly();
     return Array.from(this.journalEntries.values())
       .filter(e => e.tenantId === tenantId)
       .map(e => ({ ...e }));

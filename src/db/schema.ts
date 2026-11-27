@@ -10,12 +10,14 @@ import { relations } from 'drizzle-orm';
 import {
   bigint,
   boolean,
+  foreignKey,
   integer,
   pgTable,
   serial,
   text,
   timestamp,
-  uniqueIndex
+  unique,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
 
 // ---------------------------------------------------------------------------
@@ -27,6 +29,7 @@ export const users = pgTable('users', {
   uid: text('uid').notNull().unique(),
   email: text('email').notNull(),
   role: text('role').notNull().default('AUDITOR_READONLY'),
+  status: text('status').notNull().default('ACTIVE'),
   createdAt: timestamp('created_at').defaultNow(),
 });
 
@@ -81,59 +84,81 @@ export const ledgerAccounts = pgTable(
     createdAt: timestamp('created_at').defaultNow(),
   },
   table => [
-    uniqueIndex('uk_ledger_tenant_account').on(table.tenantId, table.accountNumber),
+    unique('uk_ledger_tenant_account').on(table.tenantId, table.accountNumber),
+    unique('uk_ledger_tenant_account_id').on(table.tenantId, table.id),
   ]
 );
 
-export const retentionRegistry = pgTable('retention_registry', {
-  id: serial('id').primaryKey(),
-  userId: integer('user_id')
-    .references(() => users.id)
-    .notNull(),
-  documentId: text('document_id').notNull(),
-  title: text('title').notNull(),
-  documentType: text('document_type').notNull(),
-  retentionDomain: text('retention_domain').notNull(),
-  policyCode: text('policy_code').notNull(),
-  effectiveDate: text('effective_date').notNull(),
-  scheduledDeletionDate: text('scheduled_deletion_date'),
-  legalHoldOverride: boolean('legal_hold_override').notNull().default(false),
-  createdAt: timestamp('created_at').defaultNow(),
-  updatedAt: timestamp('updated_at').defaultNow(),
-});
+export const retentionRegistry = pgTable(
+  'retention_registry',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id)
+      .notNull(),
+    tenantId: text('tenant_id').notNull(),
+    documentId: text('document_id').notNull(),
+    title: text('title').notNull(),
+    documentType: text('document_type').notNull(),
+    retentionDomain: text('retention_domain').notNull(),
+    policyCode: text('policy_code').notNull(),
+    effectiveDate: text('effective_date').notNull(),
+    scheduledDeletionDate: text('scheduled_deletion_date'),
+    legalHoldOverride: boolean('legal_hold_override').notNull().default(false),
+    createdAt: timestamp('created_at').defaultNow(),
+    updatedAt: timestamp('updated_at').defaultNow(),
+  },
+  table => [
+    uniqueIndex('uk_tenant_registry_doc').on(table.tenantId, table.documentId),
+  ]
+);
 
-export const legalHolds = pgTable('legal_holds', {
-  id: serial('id').primaryKey(),
-  userId: integer('user_id')
-    .references(() => users.id)
-    .notNull(),
-  holdCode: text('hold_code').notNull().unique(),
-  matterTitle: text('matter_title').notNull(),
-  caseReference: text('case_reference').notNull(),
-  triggerType: text('trigger_type').notNull(),
-  custodian: text('custodian').notNull(),
-  issuingAuthority: text('issuing_authority').notNull(),
-  status: text('status').notNull().default('ACTIVE'),
-  effectiveAt: text('effective_at').notNull(),
-  reviewDate: text('review_date').notNull(),
-  releasedAt: text('released_at'),
-  releaseAuthorizationRef: text('release_authorization_ref'),
-  createdAt: timestamp('created_at').defaultNow(),
-});
+export const legalHolds = pgTable(
+  'legal_holds',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id)
+      .notNull(),
+    tenantId: text('tenant_id').notNull().default('default_tenant'),
+    holdCode: text('hold_code').notNull().unique(),
+    matterTitle: text('matter_title').notNull(),
+    caseReference: text('case_reference').notNull(),
+    triggerType: text('trigger_type').notNull(),
+    custodian: text('custodian').notNull(),
+    issuingAuthority: text('issuing_authority').notNull(),
+    status: text('status').notNull().default('ACTIVE'),
+    effectiveAt: text('effective_at').notNull(),
+    reviewDate: text('review_date').notNull(),
+    releasedAt: text('released_at'),
+    releaseAuthorizationRef: text('release_authorization_ref'),
+    createdAt: timestamp('created_at').defaultNow(),
+  },
+  table => [
+    uniqueIndex('uk_tenant_legal_hold').on(table.tenantId, table.holdCode),
+  ]
+);
 
-export const accountingPeriods = pgTable('accounting_periods', {
-  id: serial('id').primaryKey(),
-  userId: integer('user_id')
-    .references(() => users.id)
-    .notNull(),
-  periodCode: text('period_code').notNull(),
-  fiscalYear: integer('fiscal_year').notNull(),
-  state: text('state').notNull().default('OPEN'),
-  startDate: text('start_date').notNull(),
-  endDate: text('end_date').notNull(),
-  reopenJustification: text('reopen_justification'),
-  createdAt: timestamp('created_at').defaultNow(),
-});
+export const accountingPeriods = pgTable(
+  'accounting_periods',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id)
+      .notNull(),
+    tenantId: text('tenant_id').notNull().default('default_tenant'),
+    periodCode: text('period_code').notNull(),
+    fiscalYear: integer('fiscal_year').notNull(),
+    state: text('state').notNull().default('OPEN'),
+    startDate: text('start_date').notNull(),
+    endDate: text('end_date').notNull(),
+    reopenJustification: text('reopen_justification'),
+    createdAt: timestamp('created_at').defaultNow(),
+  },
+  table => [
+    uniqueIndex('uk_tenant_period').on(table.tenantId, table.periodCode),
+  ]
+);
 
 export const ledgerEntries = pgTable(
   'ledger_entries',
@@ -159,22 +184,36 @@ export const ledgerEntries = pgTable(
   },
   table => [
     uniqueIndex('uk_ledger_tenant_idempotency').on(table.tenantId, table.idempotencyKey),
+    unique('uk_ledger_tenant_entry_id').on(table.tenantId, table.id),
   ]
 );
 
-export const journalLines = pgTable('journal_lines', {
-  id: serial('id').primaryKey(),
-  journalId: integer('journal_id')
-    .references(() => ledgerEntries.id, { onDelete: 'restrict' })
-    .notNull(),
-  userId: integer('user_id')
-    .references(() => users.id)
-    .notNull(),
-  tenantId: text('tenant_id').notNull(),
-  accountNumber: text('account_number').notNull(),
-  debitMinor: bigint('debit_minor', { mode: 'number' }).notNull().default(0),
-  creditMinor: bigint('credit_minor', { mode: 'number' }).notNull().default(0),
-});
+export const journalLines = pgTable(
+  'journal_lines',
+  {
+    id: serial('id').primaryKey(),
+    journalId: integer('journal_id').notNull(),
+    userId: integer('user_id')
+      .references(() => users.id)
+      .notNull(),
+    tenantId: text('tenant_id').notNull(),
+    accountNumber: text('account_number').notNull(),
+    debitMinor: bigint('debit_minor', { mode: 'number' }).notNull().default(0),
+    creditMinor: bigint('credit_minor', { mode: 'number' }).notNull().default(0),
+  },
+  table => [
+    foreignKey({
+      columns: [table.tenantId, table.journalId],
+      foreignColumns: [ledgerEntries.tenantId, ledgerEntries.id],
+      name: 'fk_journal_lines_tenant_entry',
+    }).onDelete('restrict'),
+    foreignKey({
+      columns: [table.tenantId, table.accountNumber],
+      foreignColumns: [ledgerAccounts.tenantId, ledgerAccounts.accountNumber],
+      name: 'fk_journal_lines_tenant_account',
+    }).onDelete('restrict'),
+  ]
+);
 
 export const fiduciaryAuditLogs = pgTable(
   'fiduciary_audit_logs',

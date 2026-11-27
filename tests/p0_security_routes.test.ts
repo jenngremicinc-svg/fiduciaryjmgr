@@ -2,7 +2,7 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * DBF-INS-58 P0 Security, AuthZ, RBAC, and Raw-Body Webhook Integration Tests
+ * DBF-INS-58 P0 Security, AuthN/Revocation, AuthZ, RBAC, and Raw-Body Webhook Integration Tests
  */
 
 import test from 'node:test';
@@ -12,14 +12,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import { createServerApp } from '../server.ts';
-import { hasAllowedFiduciaryRole, isVerifiedAdminClaim } from '../src/middleware/auth.ts';
+import { hasAllowedFiduciaryRole, type TokenVerifier } from '../src/middleware/auth.ts';
+import { roleHasPermission } from '../src/services/authorizationService.ts';
 import { StripeWebhookController } from '../src/controllers/StripeWebhookController.ts';
 import { SigningWebhookService } from '../src/services/signingWebhookService.ts';
 import { IdentityVelocityEngine } from '../src/services/identityVelocityEngine.ts';
 
 async function withTestServer(
   run: (baseUrl: string) => Promise<void>,
-  tokenVerifier?: (token: string) => Promise<DecodedIdToken>
+  tokenVerifier?: TokenVerifier
 ) {
   const app = await createServerApp({
     includeVite: false,
@@ -44,8 +45,18 @@ async function withTestServer(
   }
 }
 
-test('P0 HTTP AuthN/AuthZ: protected endpoints fail closed without verified Firebase token', async () => {
-  const unverifiedVerifier = async (token: string): Promise<DecodedIdToken> => {
+test('P0 HTTP AuthN/AuthZ: protected endpoints fail closed on missing, invalid, revoked, and unverified Firebase tokens', async () => {
+  let sawCheckRevokedTrue = false;
+
+  const strictVerifier: TokenVerifier = async (token, checkRevoked): Promise<DecodedIdToken> => {
+    if (checkRevoked === true) {
+      sawCheckRevokedTrue = true;
+    }
+    if (token === 'revoked-session-token') {
+      const err = new Error('Firebase ID token has been revoked.') as Error & { code?: string };
+      err.code = 'auth/id-token-revoked';
+      throw err;
+    }
     if (token === 'unverified-email-token') {
       return {
         uid: 'usr-unverified',
@@ -72,6 +83,7 @@ test('P0 HTTP AuthN/AuthZ: protected endpoints fail closed without verified Fire
       ['GET', '/api/me'],
       ['POST', '/api/auth/bootstrap-admin'],
       ['POST', '/api/auth/roles'],
+      ['POST', '/api/auth/users/status'],
       ['GET', '/api/auth/roles/audit'],
       ['GET', '/api/retention-registry'],
       ['POST', '/api/retention-registry'],
@@ -91,71 +103,54 @@ test('P0 HTTP AuthN/AuthZ: protected endpoints fail closed without verified Fire
       assert.equal(res.status, 401, `${method} ${route} must reject missing token with 401`);
     }
 
+    const revokedRes = await fetch(`${baseUrl}/api/me`, {
+      headers: { Authorization: 'Bearer revoked-session-token' },
+    });
+    assert.equal(revokedRes.status, 401, 'Revoked token must be rejected with 401');
+    assert.equal(sawCheckRevokedTrue, true, 'Middleware must pass checkRevoked=true');
+
+    const invalidRes = await fetch(`${baseUrl}/api/me`, {
+      headers: { Authorization: 'Bearer invalid-token' },
+    });
+    assert.equal(invalidRes.status, 401);
+
     const unverifiedRes = await fetch(`${baseUrl}/api/me`, {
       headers: { Authorization: 'Bearer unverified-email-token' },
     });
     assert.equal(unverifiedRes.status, 403, 'Unverified email must be blocked with 403');
-  }, unverifiedVerifier);
+  }, strictVerifier);
 });
 
-test('P0 RBAC: server-side capability checks & verified custom claims reject email-based auto-grants', () => {
-  const usersSource = fs.readFileSync(
-    path.resolve(process.cwd(), 'src/db/users.ts'),
-    'utf8'
-  );
-  assert.equal(
-    usersSource.includes('jenngremicinc@gmail.com'),
-    false,
-    'Hardcoded admin email must never exist in server authority code'
-  );
-  assert.equal(
-    usersSource.includes('resolveDefaultRoleForEmail'),
-    false,
-    'Email-based role resolution must be removed'
-  );
+test('P0 RBAC: server-side permission matrix enforces strict separation and zero email/claim auto-grants', () => {
+  for (const file of ['src/db/users.ts', 'src/db/rolesRepository.ts', 'src/middleware/auth.ts']) {
+    const source = fs.readFileSync(path.resolve(process.cwd(), file), 'utf8');
+    assert.equal(
+      source.includes('jenngremicinc@gmail.com'),
+      false,
+      `Hardcoded admin email must never exist in ${file}`
+    );
+    assert.equal(
+      source.includes('resolveDefaultRoleForEmail'),
+      false,
+      `Email-based role resolution must never exist in ${file}`
+    );
+  }
 
-  assert.equal(
-    isVerifiedAdminClaim({
-      uid: 'u1',
-      aud: 'test',
-      auth_time: 0,
-      exp: 9999999999,
-      firebase: { identities: {}, sign_in_provider: 'google.com' },
-      iat: 0,
-      iss: 'test',
-      sub: 'u1',
-      admin: true,
-    }),
-    true
-  );
-  assert.equal(
-    isVerifiedAdminClaim({
-      uid: 'u2',
-      aud: 'test',
-      auth_time: 0,
-      exp: 9999999999,
-      firebase: { identities: {}, sign_in_provider: 'google.com' },
-      iat: 0,
-      iss: 'test',
-      sub: 'u2',
-    }),
-    false
-  );
+  assert.equal(roleHasPermission('AUDITOR_READONLY', 'LEDGER_ENTRY_READ'), true);
+  assert.equal(roleHasPermission('AUDITOR_READONLY', 'LEDGER_ENTRY_SUBMIT'), false);
+  assert.equal(roleHasPermission('FIDUCIARY_OPERATOR', 'LEDGER_ENTRY_SUBMIT'), true);
+  assert.equal(roleHasPermission('FIDUCIARY_OPERATOR', 'LEDGER_ENTRY_APPROVE'), false);
+  assert.equal(roleHasPermission('FIDUCIARY_APPROVER', 'LEDGER_ENTRY_APPROVE'), true);
+  assert.equal(roleHasPermission('FIDUCIARY_APPROVER', 'LEDGER_ENTRY_SUBMIT'), false);
+  assert.equal(roleHasPermission('FIDUCIARY_APPROVER', 'ROLE_ADMINISTER'), false);
+  assert.equal(roleHasPermission('FIDUCIARY_ADMIN', 'ROLE_ADMINISTER'), true);
 
   assert.equal(
     hasAllowedFiduciaryRole('AUDITOR_READONLY', ['FIDUCIARY_OPERATOR', 'FIDUCIARY_ADMIN']),
     false
   );
   assert.equal(
-    hasAllowedFiduciaryRole('FIDUCIARY_OPERATOR', ['FIDUCIARY_APPROVER', 'FIDUCIARY_ADMIN']),
-    false
-  );
-  assert.equal(
     hasAllowedFiduciaryRole('FIDUCIARY_APPROVER', ['FIDUCIARY_APPROVER', 'FIDUCIARY_ADMIN']),
-    true
-  );
-  assert.equal(
-    hasAllowedFiduciaryRole('FIDUCIARY_ADMIN', ['FIDUCIARY_APPROVER']),
     true
   );
 });

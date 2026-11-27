@@ -2,12 +2,13 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * Cloud SQL Transactional Financial Ledger Repository (FND-02, FND-05, FND-06)
+ * Cloud SQL Transactional Financial Ledger Repository (FND-02, FND-05, FND-06 / P0-01..P0-05)
  * Authoritative PostgreSQL persistence pathway:
  * - Explicit tenantId scoping on every read, write, account check, approval, and reversal
  * - Exact integer minor-unit fixed-point arithmetic (10^-4 scale, MAX_SAFE_MONETARY_AMOUNT)
  * - Transaction advisory locking + composite (tenant_id, idempotency_key) unique index
  * - Frozen-account rejection & atomic append-only audit trail
+ * - Durable rejection/failure audit logging committed independently of rolled-back writes
  */
 
 import { and, desc, eq, inArray, sql } from 'drizzle-orm';
@@ -22,8 +23,11 @@ import {
   toMinorUnits,
   validateJournalBalance,
 } from './schema.ts';
-import { createAuthorityRepository } from './users.ts';
-import { appendAuditRecordWithExecutor } from './auditRepository.ts';
+import { createUserRepository } from './users.ts';
+import {
+  appendAuditRecordWithExecutor,
+  createAuditRepository,
+} from './auditRepository.ts';
 
 export type LedgerDb = PgDatabase<PgQueryResultHKT, typeof schema>;
 
@@ -45,6 +49,14 @@ export class LedgerNotFoundError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'LedgerNotFoundError';
+  }
+}
+
+export class SeparationOfDutiesError extends Error {
+  public readonly statusCode = 403;
+  constructor(message = 'Forbidden: Separation of duties prohibits self-approval.') {
+    super(message);
+    this.name = 'SeparationOfDutiesError';
   }
 }
 
@@ -101,7 +113,36 @@ function canonicalPayloadForEntry(tenantId: string, input: SubmitLedgerEntryInpu
 }
 
 export function createLedgerRepository(database: LedgerDb = db) {
-  const authority = createAuthorityRepository(database);
+  const userRepo = createUserRepository(database);
+  const auditRepo = createAuditRepository(database);
+
+  /**
+   * Persists audit evidence for rejected or failed ledger operations in a standalone
+   * transaction so audit history survives financial transaction rollbacks.
+   */
+  async function recordRejectedLedgerAuditSafe(params: {
+    userId: number;
+    uid: string;
+    email: string;
+    tenantId: string;
+    action: string;
+    ipAddress: string;
+    metadata: Record<string, unknown>;
+  }) {
+    try {
+      await auditRepo.appendTenantAuditLog({
+        userId: params.userId,
+        trustId: params.tenantId,
+        actorId: params.uid,
+        actorName: params.email || params.uid,
+        action: params.action,
+        ipAddress: params.ipAddress,
+        metadata: params.metadata,
+      });
+    } catch (auditErr) {
+      console.error('Failed to record rejected ledger audit event:', auditErr);
+    }
+  }
 
   async function listLedgerAccountsInDb(tenantId: string) {
     try {
@@ -154,10 +195,13 @@ export function createLedgerRepository(database: LedgerDb = db) {
       throw new LedgerValidationError(`Invalid account status: ${String(status)}`);
     }
 
-    const owner = await authority.getOrCreateUser(uid, email);
+    const owner = await userRepo.getOrCreateUser(uid, email);
 
     try {
       return await database.transaction(async tx => {
+        await tx.execute(
+          sql`SELECT set_config('app.current_tenant_id', ${tenantId}, true)`
+        );
         const inserted = await tx
           .insert(ledgerAccounts)
           .values({
@@ -193,9 +237,17 @@ export function createLedgerRepository(database: LedgerDb = db) {
       });
     } catch (error) {
       if (isUniqueConstraintError(error)) {
-        throw new LedgerConflictError(
-          `Ledger account "${accountNumber}" already exists in tenant "${tenantId}".`
-        );
+        const msg = `Ledger account "${accountNumber}" already exists in tenant "${tenantId}".`;
+        await recordRejectedLedgerAuditSafe({
+          userId: owner.id,
+          uid,
+          email,
+          tenantId,
+          action: 'LEDGER_ACCOUNT_REJECTED',
+          ipAddress,
+          metadata: { accountNumber, reason: msg },
+        });
+        throw new LedgerConflictError(msg);
       }
       if (error instanceof LedgerValidationError || error instanceof LedgerConflictError) {
         throw error;
@@ -267,48 +319,71 @@ export function createLedgerRepository(database: LedgerDb = db) {
     input: SubmitLedgerEntryInput,
     ipAddress: string
   ) {
+    const owner = await userRepo.getOrCreateUser(uid, email);
+    const entryNumber = (input.entryNumber || '').trim();
+    const cleanKey = (input.idempotencyKey || '').trim();
+
+    const failValidation = async (reason: string): Promise<never> => {
+      await recordRejectedLedgerAuditSafe({
+        userId: owner.id,
+        uid,
+        email,
+        tenantId,
+        action: 'LEDGER_ENTRY_REJECTED',
+        ipAddress,
+        metadata: {
+          entryNumber: entryNumber || null,
+          idempotencyKey: cleanKey || null,
+          stage: 'validation',
+          reason,
+        },
+      });
+      throw new LedgerValidationError(reason);
+    };
+
     const currency = (input.currency || 'USD').trim().toUpperCase();
     if (!/^[A-Z]{3}$/.test(currency)) {
-      throw new LedgerValidationError(`Invalid ISO-4217 currency code: ${input.currency}`);
+      await failValidation(`Invalid ISO-4217 currency code: ${input.currency}`);
     }
-    const cleanKey = (input.idempotencyKey || '').trim();
     if (cleanKey.length < 3 || cleanKey.length > 128) {
-      throw new LedgerValidationError('An idempotencyKey (3–128 characters) is required.');
+      await failValidation('An idempotencyKey (3–128 characters) is required.');
     }
-    if (!input.entryNumber || input.entryNumber.trim().length < 2) {
-      throw new LedgerValidationError('An entryNumber is required.');
+    if (entryNumber.length < 2) {
+      await failValidation('An entryNumber is required.');
     }
     if (!Array.isArray(input.lines) || input.lines.length < 2) {
-      throw new LedgerValidationError('At least two journal lines are required.');
+      await failValidation('At least two journal lines are required.');
     }
     for (const line of input.lines) {
       if (!line.accountNumber || line.accountNumber.trim().length < 2) {
-        throw new LedgerValidationError('Each journal line must specify a valid accountNumber.');
+        await failValidation('Each journal line must specify a valid accountNumber.');
       }
     }
 
-    let balanceCheck: ReturnType<typeof validateJournalBalance>;
-    let payloadHash: string;
+    let balanceCheck!: ReturnType<typeof validateJournalBalance>;
+    let payloadHash!: string;
     try {
       balanceCheck = validateJournalBalance(input.lines);
       if (!balanceCheck.isValid) {
-        throw new LedgerValidationError(balanceCheck.error || 'Journal entry is unbalanced.');
+        await failValidation(balanceCheck.error || 'Journal entry is unbalanced.');
       }
       payloadHash = await sha256Hex(canonicalPayloadForEntry(tenantId, input));
     } catch (error) {
       if (error instanceof LedgerValidationError) throw error;
-      throw new LedgerValidationError(
+      await failValidation(
         error instanceof Error ? error.message : 'Invalid monetary amount.'
       );
     }
 
-    const owner = await authority.getOrCreateUser(uid, email);
     const uniqueAccountNumbers = Array.from(
       new Set(input.lines.map(l => l.accountNumber.trim()))
     );
 
     try {
       return await database.transaction(async tx => {
+        await tx.execute(
+          sql`SELECT set_config('app.current_tenant_id', ${tenantId}, true)`
+        );
         const lockKey = `idem:${tenantId}::${cleanKey}`;
         await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`);
 
@@ -351,7 +426,7 @@ export function createLedgerRepository(database: LedgerDb = db) {
 
         const createdAtIso = new Date().toISOString();
         const entryHash = await sha256Hex(
-          `${tenantId}|${input.entryNumber.trim()}|${payloadHash}|${createdAtIso}`
+          `${tenantId}|${entryNumber}|${payloadHash}|${createdAtIso}`
         );
 
         const insertedEntries = await tx
@@ -359,7 +434,7 @@ export function createLedgerRepository(database: LedgerDb = db) {
           .values({
             userId: owner.id,
             tenantId,
-            entryNumber: input.entryNumber.trim(),
+            entryNumber,
             description: input.description.trim(),
             currency,
             status: 'pending_approval',
@@ -416,13 +491,43 @@ export function createLedgerRepository(database: LedgerDb = db) {
 
         if (existing.length > 0) {
           if (existing[0].payloadHash !== payloadHash) {
-            throw new LedgerConflictError(
-              'Idempotency conflict: payload differs from original submission.'
-            );
+            const conflictMsg = 'Idempotency conflict: payload differs from original submission.';
+            await recordRejectedLedgerAuditSafe({
+              userId: owner.id,
+              uid,
+              email,
+              tenantId,
+              action: 'LEDGER_ENTRY_REJECTED',
+              ipAddress,
+              metadata: {
+                entryNumber,
+                idempotencyKey: cleanKey,
+                stage: 'idempotency_conflict',
+                reason: conflictMsg,
+              },
+            });
+            throw new LedgerConflictError(conflictMsg);
           }
           return { entry: existing[0], idempotentReplay: true };
         }
       }
+
+      const reason = error instanceof Error ? error.message : 'Failed to submit ledger entry.';
+      await recordRejectedLedgerAuditSafe({
+        userId: owner.id,
+        uid,
+        email,
+        tenantId,
+        action: 'LEDGER_ENTRY_REJECTED',
+        ipAddress,
+        metadata: {
+          entryNumber,
+          idempotencyKey: cleanKey,
+          stage: 'transaction',
+          reason,
+        },
+      });
+
       if (error instanceof LedgerConflictError || error instanceof LedgerValidationError) {
         throw error;
       }
@@ -438,10 +543,13 @@ export function createLedgerRepository(database: LedgerDb = db) {
     entryId: number,
     ipAddress: string
   ) {
-    const owner = await authority.getOrCreateUser(uid, email);
+    const owner = await userRepo.getOrCreateUser(uid, email);
 
     try {
       return await database.transaction(async tx => {
+        await tx.execute(
+          sql`SELECT set_config('app.current_tenant_id', ${tenantId}, true)`
+        );
         const lockKey = `entry:${tenantId}:${entryId}`;
         await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`);
 
@@ -456,6 +564,11 @@ export function createLedgerRepository(database: LedgerDb = db) {
         }
 
         const existing = rows[0];
+        if (existing.actorId === uid) {
+          throw new SeparationOfDutiesError(
+            'Forbidden: Separation of duties prohibits the submitter from approving their own journal entry.'
+          );
+        }
         if (existing.status !== 'pending_approval') {
           throw new LedgerConflictError(
             `Cannot approve journal entry from state "${existing.status}".`
@@ -539,7 +652,22 @@ export function createLedgerRepository(database: LedgerDb = db) {
         return updated[0];
       });
     } catch (error) {
+      const reason = error instanceof Error ? error.message : 'Failed to approve ledger entry.';
+      await recordRejectedLedgerAuditSafe({
+        userId: owner.id,
+        uid,
+        email,
+        tenantId,
+        action:
+          error instanceof SeparationOfDutiesError
+            ? 'SEPARATION_OF_DUTIES_VIOLATION'
+            : 'LEDGER_APPROVAL_REJECTED',
+        ipAddress,
+        metadata: { journalId: entryId, reason },
+      });
+
       if (
+        error instanceof SeparationOfDutiesError ||
         error instanceof LedgerNotFoundError ||
         error instanceof LedgerConflictError ||
         error instanceof LedgerValidationError
@@ -559,13 +687,27 @@ export function createLedgerRepository(database: LedgerDb = db) {
     reason: string,
     ipAddress: string
   ) {
+    const owner = await userRepo.getOrCreateUser(uid, email);
+
     if (!reason || reason.trim().length < 5) {
-      throw new LedgerValidationError('Reversal requires a documented reason (>= 5 characters).');
+      const msg = 'Reversal requires a documented reason (>= 5 characters).';
+      await recordRejectedLedgerAuditSafe({
+        userId: owner.id,
+        uid,
+        email,
+        tenantId,
+        action: 'LEDGER_REVERSAL_REJECTED',
+        ipAddress,
+        metadata: { journalId: entryId, reason: msg },
+      });
+      throw new LedgerValidationError(msg);
     }
-    const owner = await authority.getOrCreateUser(uid, email);
 
     try {
       return await database.transaction(async tx => {
+        await tx.execute(
+          sql`SELECT set_config('app.current_tenant_id', ${tenantId}, true)`
+        );
         const lockKey = `entry:${tenantId}:${entryId}`;
         await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`);
 
@@ -667,6 +809,17 @@ export function createLedgerRepository(database: LedgerDb = db) {
         };
       });
     } catch (error) {
+      const errReason = error instanceof Error ? error.message : 'Failed to reverse ledger entry.';
+      await recordRejectedLedgerAuditSafe({
+        userId: owner.id,
+        uid,
+        email,
+        tenantId,
+        action: 'LEDGER_REVERSAL_REJECTED',
+        ipAddress,
+        metadata: { journalId: entryId, reason: errReason },
+      });
+
       if (
         error instanceof LedgerNotFoundError ||
         error instanceof LedgerConflictError ||
@@ -679,6 +832,43 @@ export function createLedgerRepository(database: LedgerDb = db) {
     }
   }
 
+  async function exportTenantLedger(tenantId: string) {
+    try {
+      const entries = await database
+        .select()
+        .from(ledgerEntries)
+        .where(eq(ledgerEntries.tenantId, tenantId))
+        .orderBy(desc(ledgerEntries.id));
+
+      const lines = await database
+        .select()
+        .from(journalLines)
+        .where(eq(journalLines.tenantId, tenantId))
+        .orderBy(journalLines.id);
+
+      return {
+        tenantId,
+        exportedAt: new Date().toISOString(),
+        entryCount: entries.length,
+        lineCount: lines.length,
+        entries: entries.map(e => ({
+          ...e,
+          lines: lines
+            .filter(l => l.journalId === e.id)
+            .map(l => ({
+              id: l.id,
+              accountNumber: l.accountNumber,
+              debit: fromMinorUnits(l.debitMinor),
+              credit: fromMinorUnits(l.creditMinor),
+            })),
+        })),
+      };
+    } catch (error) {
+      console.error('Failed to export tenant ledger:', error);
+      throw new Error('Failed to export tenant ledger data.', { cause: error });
+    }
+  }
+
   return {
     listLedgerAccountsInDb,
     createLedgerAccountInDb,
@@ -687,6 +877,7 @@ export function createLedgerRepository(database: LedgerDb = db) {
     submitLedgerEntryInDb,
     approveAndPostLedgerEntryInDb,
     reverseLedgerEntryInDb,
+    exportTenantLedger,
   };
 }
 
@@ -699,3 +890,4 @@ export const getLedgerEntryWithLinesInDb = defaultLedgerRepo.getLedgerEntryWithL
 export const submitLedgerEntryInDb = defaultLedgerRepo.submitLedgerEntryInDb;
 export const approveAndPostLedgerEntryInDb = defaultLedgerRepo.approveAndPostLedgerEntryInDb;
 export const reverseLedgerEntryInDb = defaultLedgerRepo.reverseLedgerEntryInDb;
+export const exportTenantLedger = defaultLedgerRepo.exportTenantLedger;
