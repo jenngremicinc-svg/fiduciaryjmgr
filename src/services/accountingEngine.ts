@@ -8,22 +8,35 @@
 import { LedgerTransaction, UFIPACategory } from '../types/trust';
 import {
   validateJournalBalance,
+  validateJournalBalanceExact,
   toMinorUnits,
   fromMinorUnits,
+  toMinorUnitsExact,
+  fromMinorUnitsExact,
+  parseAuthoritativeMonetaryInput,
   DbJournalLine
 } from '../db/schema';
 import { JournalLine, JournalEntry } from '../types';
 
-export { toMinorUnits, fromMinorUnits };
+export {
+  toMinorUnits,
+  fromMinorUnits,
+  toMinorUnitsExact,
+  fromMinorUnitsExact,
+  validateJournalBalanceExact,
+  parseAuthoritativeMonetaryInput,
+};
 
 export interface LedgerValidationResult {
   isValid: boolean;
   totalDebit: number;
   totalCredit: number;
+  totalDebitExact: string;
+  totalCreditExact: string;
 }
 
 /**
- * Validates a journal entry using exact integer minor-unit arithmetic (no float tolerance drift),
+ * Validates a journal entry using exact BigInt minor-unit arithmetic (no float tolerance drift),
  * ensuring debits exactly equal credits and rejecting empty, negative, or dual-sided lines.
  */
 export function validateJournalEntry(entry: JournalEntry | any): boolean {
@@ -31,7 +44,7 @@ export function validateJournalEntry(entry: JournalEntry | any): boolean {
     throw new Error('Validation Error: Journal entry object is undefined or null.');
   }
 
-  const lines: Array<JournalLine | DbJournalLine | { debit: number; credit: number }> =
+  const lines: Array<JournalLine | DbJournalLine | { debit: number | string; credit: number | string }> =
     entry.journal_lines || entry.lines;
 
   if (!lines || !Array.isArray(lines) || lines.length === 0) {
@@ -40,8 +53,8 @@ export function validateJournalEntry(entry: JournalEntry | any): boolean {
     );
   }
 
-  const result = validateJournalBalance(
-    lines.map(l => ({ debit: Number(l.debit ?? 0), credit: Number(l.credit ?? 0) }))
+  const result = validateJournalBalanceExact(
+    lines.map(l => ({ debit: l.debit ?? '0', credit: l.credit ?? '0' }))
   );
 
   if (!result.isValid) {
@@ -59,18 +72,20 @@ export function validateJournalEntry(entry: JournalEntry | any): boolean {
  */
 export function validateAndPostLedgerTransaction(
   entryNumber: string,
-  lines: Array<JournalLine | DbJournalLine | { debit: number; credit: number }>
+  lines: Array<JournalLine | DbJournalLine | { debit: number | string; credit: number | string }>
 ): LedgerValidationResult {
   validateJournalEntry({ entryNumber, lines });
 
-  const validation = validateJournalBalance(
-    lines.map(l => ({ debit: Number(l.debit ?? 0), credit: Number(l.credit ?? 0) }))
+  const validation = validateJournalBalanceExact(
+    lines.map(l => ({ debit: l.debit ?? '0', credit: l.credit ?? '0' }))
   );
 
   return {
     isValid: validation.isValid,
-    totalDebit: validation.totalDebit,
-    totalCredit: validation.totalCredit
+    totalDebit: Number(validation.totalDebitExact),
+    totalCredit: Number(validation.totalCreditExact),
+    totalDebitExact: validation.totalDebitExact,
+    totalCreditExact: validation.totalCreditExact,
   };
 }
 
@@ -138,19 +153,19 @@ export const DEFAULT_LEDGER_TRANSACTIONS: LedgerTransaction[] = [
 ];
 
 /**
- * Exact penny-preserving UFIPA split using integer cent allocation
+ * Exact penny-preserving UFIPA split using BigInt cent allocation
  * (odd cent remainder allocated deterministically to principal per statutory convention).
  */
 export function calculateUFIPASplit(
   category: UFIPACategory,
-  grossAmount: number
+  grossAmount: number | string
 ): {
   principalPortion: number;
   incomePortion: number;
   defaultSchedule: 'Schedule A' | 'Schedule B' | 'Schedule C' | 'Schedule D' | 'Schedule E' | 'Schedule F';
 } {
-  const grossMinor = toMinorUnits(grossAmount);
-  if (grossMinor < 0) {
+  const grossMinor = parseAuthoritativeMonetaryInput(grossAmount);
+  if (grossMinor < 0n) {
     throw new Error('UFIPA split grossAmount cannot be negative.');
   }
 
@@ -169,12 +184,12 @@ export function calculateUFIPASplit(
     case 'EXPENSE_COURT_COST':
     case 'EXPENSE_PROPERTY_TAX': {
       // Split at cent granularity (100 minor sub-units = 1 cent) so remainder stays deterministic
-      const totalCents = Math.round(grossMinor / 100);
-      const incomeCents = Math.floor(totalCents / 2);
+      const totalCents = (grossMinor + 50n) / 100n;
+      const incomeCents = totalCents / 2n;
       const principalCents = totalCents - incomeCents;
       return {
-        principalPortion: principalCents / 100,
-        incomePortion: incomeCents / 100,
+        principalPortion: fromMinorUnits(principalCents * 100n),
+        incomePortion: fromMinorUnits(incomeCents * 100n),
         defaultSchedule: 'Schedule C'
       };
     }
@@ -190,17 +205,17 @@ export function calculateUFIPASplit(
 }
 
 export function generateAccountingSummary(transactions: LedgerTransaction[]) {
-  let totalIncomeMinor = 0;
-  let totalPrincipalMinor = 0;
-  let totalExpensesMinor = 0;
-  let totalDistributionsMinor = 0;
+  let totalIncomeMinor = 0n;
+  let totalPrincipalMinor = 0n;
+  let totalExpensesMinor = 0n;
+  let totalDistributionsMinor = 0n;
 
-  let totalPrincipalReceiptsMinor = 0;
-  let totalPrincipalDisbursementsMinor = 0;
-  let totalPrincipalDistributionsMinor = 0;
-  let totalIncomeReceiptsMinor = 0;
-  let totalIncomeDisbursementsMinor = 0;
-  let totalIncomeDistributionsMinor = 0;
+  let totalPrincipalReceiptsMinor = 0n;
+  let totalPrincipalDisbursementsMinor = 0n;
+  let totalPrincipalDistributionsMinor = 0n;
+  let totalIncomeReceiptsMinor = 0n;
+  let totalIncomeDisbursementsMinor = 0n;
+  let totalIncomeDistributionsMinor = 0n;
 
   const scheduleB: LedgerTransaction[] = [];
   const scheduleC: LedgerTransaction[] = [];
@@ -208,12 +223,12 @@ export function generateAccountingSummary(transactions: LedgerTransaction[]) {
   const scheduleE: LedgerTransaction[] = [];
   const scheduleF: LedgerTransaction[] = [];
 
-  const categoryTotalsMinor: Record<string, number> = {};
+  const categoryTotalsMinor: Record<string, bigint> = {};
 
   for (const tx of transactions) {
-    const grossMinor = toMinorUnits(tx.grossAmount);
-    const principalMinor = toMinorUnits(tx.principalPortion);
-    const incomeMinor = toMinorUnits(tx.incomePortion);
+    const grossMinor = parseAuthoritativeMonetaryInput(tx.grossAmount);
+    const principalMinor = parseAuthoritativeMonetaryInput(tx.principalPortion);
+    const incomeMinor = parseAuthoritativeMonetaryInput(tx.incomePortion);
 
     totalIncomeMinor += incomeMinor;
     totalPrincipalMinor += principalMinor;
@@ -236,8 +251,8 @@ export function generateAccountingSummary(transactions: LedgerTransaction[]) {
     }
     if (tx.category.startsWith('EXPENSE_')) {
       totalExpensesMinor += grossMinor;
-      if (principalMinor > 0) totalPrincipalDisbursementsMinor += principalMinor;
-      if (incomeMinor > 0) totalIncomeDisbursementsMinor += incomeMinor;
+      if (principalMinor > 0n) totalPrincipalDisbursementsMinor += principalMinor;
+      if (incomeMinor > 0n) totalIncomeDisbursementsMinor += incomeMinor;
     }
     if (tx.category.startsWith('DISTRIBUTION_')) {
       totalDistributionsMinor += grossMinor;
@@ -248,11 +263,11 @@ export function generateAccountingSummary(transactions: LedgerTransaction[]) {
       }
     }
 
-    categoryTotalsMinor[tx.category] = (categoryTotalsMinor[tx.category] || 0) + grossMinor;
+    categoryTotalsMinor[tx.category] = (categoryTotalsMinor[tx.category] || 0n) + grossMinor;
   }
 
-  const startingPrincipalMinor = toMinorUnits(1500000.0);
-  const startingIncomeMinor = 0;
+  const startingPrincipalMinor = toMinorUnitsExact('1500000.0000');
+  const startingIncomeMinor = 0n;
 
   const endingPrincipalBalanceMinor =
     startingPrincipalMinor +

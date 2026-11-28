@@ -86,6 +86,11 @@ export const ledgerAccounts = pgTable(
   table => [
     unique('uk_ledger_tenant_account').on(table.tenantId, table.accountNumber),
     unique('uk_ledger_tenant_account_id').on(table.tenantId, table.id),
+    unique('uk_ledger_tenant_account_currency').on(
+      table.tenantId,
+      table.accountNumber,
+      table.currency
+    ),
   ]
 );
 
@@ -176,6 +181,7 @@ export const ledgerEntries = pgTable(
     approvedBy: text('approved_by'),
     postedAt: timestamp('posted_at'),
     reversedByEntryId: integer('reversed_by_entry_id'),
+    reversesEntryId: integer('reverses_entry_id'),
     reversalReason: text('reversal_reason'),
     idempotencyKey: text('idempotency_key').notNull(),
     payloadHash: text('payload_hash').notNull(),
@@ -185,6 +191,13 @@ export const ledgerEntries = pgTable(
   table => [
     uniqueIndex('uk_ledger_tenant_idempotency').on(table.tenantId, table.idempotencyKey),
     unique('uk_ledger_tenant_entry_id').on(table.tenantId, table.id),
+    unique('uk_ledger_tenant_entry_currency').on(table.tenantId, table.id, table.currency),
+    unique('uk_ledger_tenant_reverses_entry').on(table.tenantId, table.reversesEntryId),
+    foreignKey({
+      columns: [table.tenantId, table.reversesEntryId],
+      foreignColumns: [table.tenantId, table.id],
+      name: 'fk_ledger_entries_tenant_reverses',
+    }).onDelete('restrict'),
   ]
 );
 
@@ -198,8 +211,9 @@ export const journalLines = pgTable(
       .notNull(),
     tenantId: text('tenant_id').notNull(),
     accountNumber: text('account_number').notNull(),
-    debitMinor: bigint('debit_minor', { mode: 'number' }).notNull().default(0),
-    creditMinor: bigint('credit_minor', { mode: 'number' }).notNull().default(0),
+    currency: text('currency').notNull().default('USD'),
+    debitMinor: bigint('debit_minor', { mode: 'bigint' }).notNull().default(0n),
+    creditMinor: bigint('credit_minor', { mode: 'bigint' }).notNull().default(0n),
   },
   table => [
     foreignKey({
@@ -211,6 +225,20 @@ export const journalLines = pgTable(
       columns: [table.tenantId, table.accountNumber],
       foreignColumns: [ledgerAccounts.tenantId, ledgerAccounts.accountNumber],
       name: 'fk_journal_lines_tenant_account',
+    }).onDelete('restrict'),
+    foreignKey({
+      columns: [table.tenantId, table.journalId, table.currency],
+      foreignColumns: [ledgerEntries.tenantId, ledgerEntries.id, ledgerEntries.currency],
+      name: 'fk_journal_lines_tenant_entry_currency',
+    }).onDelete('restrict'),
+    foreignKey({
+      columns: [table.tenantId, table.accountNumber, table.currency],
+      foreignColumns: [
+        ledgerAccounts.tenantId,
+        ledgerAccounts.accountNumber,
+        ledgerAccounts.currency,
+      ],
+      name: 'fk_journal_lines_tenant_account_currency',
     }).onDelete('restrict'),
   ]
 );
@@ -315,42 +343,72 @@ export const fiduciaryAuditLogsRelations = relations(fiduciaryAuditLogs, ({ one 
 // ---------------------------------------------------------------------------
 
 export const MINOR_UNIT_SCALE = 10000; // 4 decimal places (NUMERIC(18, 4))
-export const MAX_SAFE_MONETARY_AMOUNT = 900_000_000_000; // $900B boundary
+export const MAX_SAFE_MONETARY_AMOUNT = 900_000_000_000; // $900B legacy JS-number compatibility boundary
+export const SUPPORTED_CURRENCIES = ['USD', 'EUR', 'GBP', 'CAD', 'CHF', 'AUD'] as const;
+export type SupportedCurrency = (typeof SUPPORTED_CURRENCIES)[number];
+
+export function assertSupportedCurrency(currency: string): SupportedCurrency {
+  const normalized = (currency || '').trim().toUpperCase();
+  if (!/^[A-Z]{3}$/.test(normalized)) {
+    throw new Error(`Invalid ISO-4217 currency code: ${String(currency)}`);
+  }
+  if (!SUPPORTED_CURRENCIES.includes(normalized as SupportedCurrency)) {
+    throw new Error(
+      `Unsupported currency "${normalized}". Supported fiduciary currencies: ${SUPPORTED_CURRENCIES.join(', ')}.`
+    );
+  }
+  return normalized as SupportedCurrency;
+}
 
 const MONETARY_SCALE_N = 4n;
 const UNITS_PER_AMOUNT = 10n ** MONETARY_SCALE_N;
+const MAX_SAFE_MINOR_UNITS_N = BigInt(MAX_SAFE_MONETARY_AMOUNT) * UNITS_PER_AMOUNT;
+// Fits safely inside signed PostgreSQL BIGINT (max 9,223,372,036,854,775,807)
 const MAX_ABSOLUTE_MINOR_UNITS = 9_000_000_000_000_000_000n;
+const MAX_MONETARY_STRING_LENGTH = 64;
 
-export function toMinorUnitsExact(amount: string | number): bigint {
-  if (typeof amount === 'number') {
-    if (!Number.isFinite(amount)) {
-      throw new Error(`Invalid monetary amount: ${amount}`);
-    }
-    amount = amount.toFixed(4);
-  }
+/**
+ * Exact decimal-string parser (P0-A4-R1).
+ * Rejects non-strings, whitespace, leading zeros, exponent notation, malformed decimals,
+ * excess fractional scale (>4), and range overflow without floating-point rounding.
+ */
+export function toMinorUnitsExact(amount: string): bigint {
   if (typeof amount !== 'string') {
-    throw new Error('Authoritative monetary input must be a decimal string or finite number.');
+    throw new Error('Authoritative monetary input must be a decimal string.');
   }
-  const clean = amount.trim();
-  const match = /^(-?)(0|[1-9]\d*)(?:\.(\d+))?$/.exec(clean);
+  if (amount.length === 0 || amount.length > MAX_MONETARY_STRING_LENGTH) {
+    throw new Error('Invalid decimal monetary format or length.');
+  }
+  const match = /^(-?)(0|[1-9]\d*)(?:\.(\d+))?$/.exec(amount);
   if (!match) {
-    throw new Error('Invalid decimal monetary format.');
+    throw new Error(`Invalid decimal monetary format: "${amount}".`);
   }
   const [, sign, whole, fractional = ''] = match;
   if (fractional.length > Number(MONETARY_SCALE_N)) {
-    throw new Error('Monetary amount exceeds permitted decimal scale (4).');
+    throw new Error(
+      `Monetary amount "${amount}" exceeds 4-decimal-place precision policy.`
+    );
   }
   const paddedFraction = fractional.padEnd(Number(MONETARY_SCALE_N), '0');
   const wholeUnits = BigInt(whole) * UNITS_PER_AMOUNT;
   const fractionalUnits = BigInt(paddedFraction || '0');
   const absoluteUnits = wholeUnits + fractionalUnits;
   if (absoluteUnits > MAX_ABSOLUTE_MINOR_UNITS) {
-    throw new Error('Monetary amount exceeds permitted range.');
+    throw new Error(`Monetary amount "${amount}" exceeds permitted range.`);
   }
-  return sign === '-' ? -absoluteUnits : absoluteUnits;
+  if (sign === '-' && absoluteUnits !== 0n) {
+    return -absoluteUnits;
+  }
+  return absoluteUnits;
 }
 
+/**
+ * Exact integer-unit to decimal-string serializer (scale 4).
+ */
 export function fromMinorUnitsExact(units: bigint): string {
+  if (typeof units !== 'bigint') {
+    throw new Error('Authoritative minor-unit serialization requires a bigint.');
+  }
   const negative = units < 0n;
   const absolute = negative ? -units : units;
   const whole = absolute / UNITS_PER_AMOUNT;
@@ -360,16 +418,53 @@ export function fromMinorUnitsExact(units: bigint): string {
   return `${negative ? '-' : ''}${whole}.${fractional}`;
 }
 
+/**
+ * Parses an authoritative monetary boundary value (decimal string preferred;
+ * finite numbers are serialized via exact String() without .toFixed() rounding).
+ */
+export function parseAuthoritativeMonetaryInput(amount: string | number): bigint {
+  if (typeof amount === 'string') {
+    return toMinorUnitsExact(amount);
+  }
+  if (typeof amount === 'number') {
+    if (!Number.isFinite(amount)) {
+      throw new Error(`Invalid monetary amount: ${String(amount)}`);
+    }
+    if (Math.abs(amount) > MAX_SAFE_MONETARY_AMOUNT) {
+      throw new Error(
+        `Monetary amount exceeds safe precision boundary: ${String(amount)}`
+      );
+    }
+    const normalizedStr = Object.is(amount, -0) ? '0' : String(amount);
+    return toMinorUnitsExact(normalizedStr);
+  }
+  throw new Error('Authoritative monetary input must be a decimal string or finite number.');
+}
+
+/**
+ * Legacy compatibility helper for non-authoritative UI / analytics callers expecting `number`.
+ */
 export function toMinorUnits(amount: number | string): number {
-  const minorBig = toMinorUnitsExact(amount);
+  const minorBig = parseAuthoritativeMonetaryInput(amount);
+  const abs = minorBig < 0n ? -minorBig : minorBig;
+  if (abs > MAX_SAFE_MINOR_UNITS_N) {
+    throw new Error(`Monetary amount exceeds safe precision boundary: ${String(amount)}`);
+  }
   const numeric = Number(minorBig);
   if (!Number.isSafeInteger(numeric)) {
-    throw new Error(`Monetary amount exceeds safe integer minor units boundary: ${String(amount)}`);
+    throw new Error(`Monetary amount exceeds safe precision boundary: ${String(amount)}`);
   }
   return numeric;
 }
 
-export function fromMinorUnits(minorUnits: number): number {
+export function fromMinorUnits(minorUnits: number | bigint): number {
+  if (typeof minorUnits === 'bigint') {
+    const abs = minorUnits < 0n ? -minorUnits : minorUnits;
+    if (abs > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new Error('Minor-unit bigint exceeds safe JS Number precision; use fromMinorUnitsExact.');
+    }
+    return Number(minorUnits) / MINOR_UNIT_SCALE;
+  }
   return minorUnits / MINOR_UNIT_SCALE;
 }
 
@@ -426,46 +521,48 @@ export interface DbDocumentRegistryEntry {
 }
 
 /**
- * Validates the double-entry invariant for journal entries using exact integer minor units
- * (10^-4 precision matching PostgreSQL NUMERIC(18, 4)), avoiding IEEE-754 float drift.
+ * Validates the double-entry invariant for journal entries using exact BigInt minor units
+ * (10^-4 precision matching PostgreSQL BIGINT / NUMERIC(18, 4)), avoiding IEEE-754 float drift.
  */
-export function validateJournalBalance(
-  lines: Array<{ debit: number; credit: number }>
-): { isValid: boolean; totalDebit: number; totalCredit: number; error?: string } {
-  let totalDebitMinor = 0;
-  let totalCreditMinor = 0;
+export function validateJournalBalanceExact(
+  lines: Array<{ debit: string | number; credit: string | number }>
+): {
+  isValid: boolean;
+  totalDebitMinor: bigint;
+  totalCreditMinor: bigint;
+  totalDebitExact: string;
+  totalCreditExact: string;
+  error?: string;
+} {
+  let totalDebitMinor = 0n;
+  let totalCreditMinor = 0n;
 
   for (const line of lines) {
-    const rawDebit = Number(line.debit ?? 0);
-    const rawCredit = Number(line.credit ?? 0);
+    const rawDebit = line.debit ?? '0';
+    const rawCredit = line.credit ?? '0';
 
-    if (!Number.isFinite(rawDebit) || !Number.isFinite(rawCredit)) {
+    const dMinor = parseAuthoritativeMonetaryInput(rawDebit);
+    const cMinor = parseAuthoritativeMonetaryInput(rawCredit);
+
+    if (dMinor < 0n || cMinor < 0n) {
       return {
         isValid: false,
-        totalDebit: 0,
-        totalCredit: 0,
-        error: 'Journal line contains non-finite monetary values.'
+        totalDebitMinor,
+        totalCreditMinor,
+        totalDebitExact: fromMinorUnitsExact(totalDebitMinor),
+        totalCreditExact: fromMinorUnitsExact(totalCreditMinor),
+        error: 'Negative debit or credit amounts are prohibited.',
       };
     }
 
-    const dMinor = toMinorUnits(rawDebit);
-    const cMinor = toMinorUnits(rawCredit);
-
-    if (dMinor < 0 || cMinor < 0) {
+    if (dMinor > 0n && cMinor > 0n) {
       return {
         isValid: false,
-        totalDebit: fromMinorUnits(totalDebitMinor),
-        totalCredit: fromMinorUnits(totalCreditMinor),
-        error: 'Negative debit or credit amounts are prohibited.'
-      };
-    }
-
-    if (dMinor > 0 && cMinor > 0) {
-      return {
-        isValid: false,
-        totalDebit: fromMinorUnits(totalDebitMinor),
-        totalCredit: fromMinorUnits(totalCreditMinor),
-        error: 'A single journal line cannot have both debit and credit values.'
+        totalDebitMinor,
+        totalCreditMinor,
+        totalDebitExact: fromMinorUnitsExact(totalDebitMinor),
+        totalCreditExact: fromMinorUnitsExact(totalCreditMinor),
+        error: 'A single journal line cannot have both debit and credit values.',
       };
     }
 
@@ -473,28 +570,59 @@ export function validateJournalBalance(
     totalCreditMinor += cMinor;
   }
 
-  const totalDebit = fromMinorUnits(totalDebitMinor);
-  const totalCredit = fromMinorUnits(totalCreditMinor);
+  const totalDebitExact = fromMinorUnitsExact(totalDebitMinor);
+  const totalCreditExact = fromMinorUnitsExact(totalCreditMinor);
 
   if (totalDebitMinor !== totalCreditMinor) {
     return {
       isValid: false,
-      totalDebit,
-      totalCredit,
-      error: `Unbalanced journal: Total Debits ($${totalDebit.toFixed(4)}) must equal Total Credits ($${totalCredit.toFixed(4)}).`
+      totalDebitMinor,
+      totalCreditMinor,
+      totalDebitExact,
+      totalCreditExact,
+      error: `Unbalanced journal: Total Debits ($${totalDebitExact}) must equal Total Credits ($${totalCreditExact}).`,
     };
   }
 
-  if (totalDebitMinor === 0 && totalCreditMinor === 0) {
+  if (totalDebitMinor === 0n && totalCreditMinor === 0n) {
     return {
       isValid: false,
-      totalDebit,
-      totalCredit,
-      error: 'Journal entry must contain non-zero monetary amounts.'
+      totalDebitMinor,
+      totalCreditMinor,
+      totalDebitExact,
+      totalCreditExact,
+      error: 'Journal entry must contain non-zero monetary amounts.',
     };
   }
 
-  return { isValid: true, totalDebit, totalCredit };
+  return {
+    isValid: true,
+    totalDebitMinor,
+    totalCreditMinor,
+    totalDebitExact,
+    totalCreditExact,
+  };
+}
+
+export function validateJournalBalance(
+  lines: Array<{ debit: number | string; credit: number | string }>
+): { isValid: boolean; totalDebit: number; totalCredit: number; error?: string } {
+  try {
+    const exact = validateJournalBalanceExact(lines);
+    return {
+      isValid: exact.isValid,
+      totalDebit: Number(exact.totalDebitExact),
+      totalCredit: Number(exact.totalCreditExact),
+      error: exact.error,
+    };
+  } catch (err) {
+    return {
+      isValid: false,
+      totalDebit: 0,
+      totalCredit: 0,
+      error: err instanceof Error ? err.message : 'Journal line contains invalid monetary values.',
+    };
+  }
 }
 
 /**

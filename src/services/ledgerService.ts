@@ -12,8 +12,9 @@ import {
   DbJournalEntry,
   DbJournalLine,
   POSTGRESQL_LEDGER_DDL,
-  toMinorUnits,
-  fromMinorUnits
+  assertSupportedCurrency,
+  fromMinorUnits,
+  parseAuthoritativeMonetaryInput,
 } from '../db/schema';
 
 export type FiduciaryRole =
@@ -58,8 +59,8 @@ export interface CreateJournalEntryRequest {
   idempotencyKey: string;
   lines: Array<{
     accountId: string;
-    debit: number;
-    credit: number;
+    debit: number | string;
+    credit: number | string;
   }>;
 }
 
@@ -76,11 +77,11 @@ function serializeCanonicalRequest(request: CreateJournalEntryRequest): string {
     tenantId: request.tenantId,
     entryNumber: request.entryNumber,
     description: request.description,
-    currency: (request.currency || 'USD').toUpperCase(),
+    currency: assertSupportedCurrency(request.currency || 'USD'),
     lines: request.lines.map(l => ({
       accountId: l.accountId,
-      debitMinor: toMinorUnits(l.debit),
-      creditMinor: toMinorUnits(l.credit)
+      debitMinor: parseAuthoritativeMonetaryInput(l.debit).toString(),
+      creditMinor: parseAuthoritativeMonetaryInput(l.credit).toString()
     }))
   });
 }
@@ -158,18 +159,15 @@ export class LedgerService {
       throw new LedgerStateError('A non-empty idempotencyKey (>= 3 chars) is required.');
     }
 
-    const currency = (request.currency || 'USD').toUpperCase();
-    if (!/^[A-Z]{3}$/.test(currency)) {
-      throw new LedgerStateError(`Invalid ISO-4217 currency code: ${request.currency}`);
-    }
+    const currency = assertSupportedCurrency(request.currency || 'USD');
 
     const normalizedLines: DbJournalLine[] = request.lines.map((l, index) => ({
       id: `jl_${index}_${l.accountId}`,
       journalId: '',
       tenantId: request.tenantId,
       accountId: l.accountId,
-      debit: fromMinorUnits(toMinorUnits(l.debit)),
-      credit: fromMinorUnits(toMinorUnits(l.credit))
+      debit: fromMinorUnits(parseAuthoritativeMonetaryInput(l.debit)),
+      credit: fromMinorUnits(parseAuthoritativeMonetaryInput(l.credit))
     }));
 
     // Enforce exact fixed-point double-entry invariant
@@ -392,8 +390,8 @@ export class LedgerService {
       journalId: '',
       tenantId: request.tenantId,
       accountId: l.accountId,
-      debit: fromMinorUnits(toMinorUnits(l.debit)),
-      credit: fromMinorUnits(toMinorUnits(l.credit))
+      debit: fromMinorUnits(parseAuthoritativeMonetaryInput(l.debit)),
+      credit: fromMinorUnits(parseAuthoritativeMonetaryInput(l.credit))
     }));
 
     validateJournalEntry({

@@ -32,6 +32,7 @@ export type FiduciaryPermission =
   | 'LEDGER_ENTRY_APPROVE'
   | 'LEDGER_ENTRY_REVERSE'
   | 'LEDGER_EXPORT'
+  | 'FX_WORKFLOW_EXECUTE'
   | 'RETENTION_READ'
   | 'RETENTION_WRITE'
   | 'DOCUMENT_EXPORT'
@@ -47,6 +48,7 @@ const ROLE_PERMISSION_MATRIX: Record<ServerFiduciaryRole, readonly FiduciaryPerm
     'LEDGER_ENTRY_APPROVE',
     'LEDGER_ENTRY_REVERSE',
     'LEDGER_EXPORT',
+    'FX_WORKFLOW_EXECUTE',
     'RETENTION_READ',
     'RETENTION_WRITE',
     'DOCUMENT_EXPORT',
@@ -59,6 +61,7 @@ const ROLE_PERMISSION_MATRIX: Record<ServerFiduciaryRole, readonly FiduciaryPerm
     'LEDGER_ENTRY_READ',
     'LEDGER_ENTRY_SUBMIT',
     'LEDGER_EXPORT',
+    'FX_WORKFLOW_EXECUTE',
     'RETENTION_READ',
     'RETENTION_WRITE',
     'DOCUMENT_EXPORT',
