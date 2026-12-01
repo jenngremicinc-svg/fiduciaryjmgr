@@ -624,6 +624,17 @@ test('P0-A5-10: Zero-exception audit immutability, tight posted->reversed column
       '127.0.0.1'
     );
 
+    // Reversed entry also rejects journal line inserts
+    await assert.rejects(
+      () =>
+        runScopedSql(
+          'tenant-alpha',
+          `INSERT INTO journal_lines (journal_id, user_id, tenant_id, account_number, currency, debit_minor, credit_minor)
+           VALUES (${sub.entry.id}, 1, 'tenant-alpha', '1010', 'USD', 25, 0);`
+        ),
+      /cannot be added to a posted or reversed/
+    );
+
     // Already reversed entry rejects every subsequent update
     await assert.rejects(
       () =>

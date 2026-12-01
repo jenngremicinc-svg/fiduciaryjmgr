@@ -1,5 +1,5 @@
 -- DBF-INS-58 P0-A5-10: Database-Level Ledger & Journal Line Immutability Triggers
--- Protects journal_lines (preventing INSERT on posted or reversed ledger entries) and posted/reversed ledger_entries from tampering or deletion.
+-- Protects journal_lines (preventing INSERT on posted or reversed ledger entries with explicit FOR UPDATE parent locking for race-free serialization) and posted/reversed ledger_entries from tampering or deletion.
 
 CREATE OR REPLACE FUNCTION prevent_journal_line_mutation()
 RETURNS TRIGGER AS $$
@@ -7,9 +7,11 @@ DECLARE
   v_status TEXT;
 BEGIN
   IF TG_OP = 'INSERT' THEN
+    -- Explicitly lock parent ledger entry row FOR UPDATE to eliminate concurrent posting/reversal race conditions
     SELECT status INTO v_status
     FROM ledger_entries
-    WHERE id = NEW.journal_id;
+    WHERE id = NEW.journal_id
+    FOR UPDATE;
 
     IF v_status = 'posted' OR v_status = 'reversed' THEN
       RAISE EXCEPTION 'journal_lines cannot be added to a posted or reversed ledger entry.';
