@@ -582,7 +582,7 @@ test('P0-A5-10: Zero-exception audit immutability, tight posted->reversed column
       /append-only/
     );
 
-    // 2. Journal lines immutable
+    // 2. Journal lines immutable (updates, deletes, and inserts into posted/reversed entries blocked)
     await assert.rejects(
       () =>
         runScopedSql(
@@ -590,6 +590,16 @@ test('P0-A5-10: Zero-exception audit immutability, tight posted->reversed column
           `DELETE FROM journal_lines WHERE journal_id = ${sub.entry.id};`
         ),
       /immutable/
+    );
+
+    await assert.rejects(
+      () =>
+        runScopedSql(
+          'tenant-alpha',
+          `INSERT INTO journal_lines (journal_id, user_id, tenant_id, account_number, currency, debit_minor, credit_minor)
+           VALUES (${sub.entry.id}, 1, 'tenant-alpha', '1010', 'USD', 50, 0);`
+        ),
+      /cannot be added to a posted or reversed/
     );
 
     // 3. Reversal trigger rejects non-existent reversing entry, short reason, or mutating reverses_entry_id

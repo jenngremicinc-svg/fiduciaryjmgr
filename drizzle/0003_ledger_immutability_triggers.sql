@@ -1,17 +1,31 @@
 -- DBF-INS-58 P0-A5-10: Database-Level Ledger & Journal Line Immutability Triggers
--- Protects journal_lines and posted/reversed ledger_entries from tampering or deletion.
+-- Protects journal_lines (preventing INSERT on posted or reversed ledger entries) and posted/reversed ledger_entries from tampering or deletion.
 
 CREATE OR REPLACE FUNCTION prevent_journal_line_mutation()
 RETURNS TRIGGER AS $$
+DECLARE
+  v_status TEXT;
 BEGIN
-  RAISE EXCEPTION 'journal_lines are immutable; % operations are prohibited.', TG_OP;
+  IF TG_OP = 'INSERT' THEN
+    SELECT status INTO v_status
+    FROM ledger_entries
+    WHERE id = NEW.journal_id;
+
+    IF v_status = 'posted' OR v_status = 'reversed' THEN
+      RAISE EXCEPTION 'journal_lines cannot be added to a posted or reversed ledger entry.';
+    END IF;
+
+    RETURN NEW;
+  ELSE
+    RAISE EXCEPTION 'journal_lines are immutable; % operations are prohibited.', TG_OP;
+  END IF;
 END;
 $$ LANGUAGE plpgsql;
 
 DROP TRIGGER IF EXISTS trg_journal_lines_immutable ON journal_lines;
 
 CREATE TRIGGER trg_journal_lines_immutable
-  BEFORE UPDATE OR DELETE ON journal_lines
+  BEFORE INSERT OR UPDATE OR DELETE ON journal_lines
   FOR EACH ROW
   EXECUTE FUNCTION prevent_journal_line_mutation();
 

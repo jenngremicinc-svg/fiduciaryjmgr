@@ -1052,7 +1052,7 @@ export function createLedgerRepository(database: LedgerDb = db) {
               entryNumber: `${existing.entryNumber}-REV`,
               description: `Reversal of ${existing.entryNumber}: ${cleanReason}`,
               currency: existing.currency,
-              status: 'posted',
+              status: 'pending_approval',
               actorId: uid,
               approvedBy: uid,
               postedAt,
@@ -1077,11 +1077,19 @@ export function createLedgerRepository(database: LedgerDb = db) {
             }))
           );
 
+          const updatedReversingRows = await tx
+            .update(ledgerEntries)
+            .set({ status: 'posted' })
+            .where(eq(ledgerEntries.id, reversingEntry.id))
+            .returning();
+
+          const finalReversingEntry = updatedReversingRows[0];
+
           const markedOriginal = await tx
             .update(ledgerEntries)
             .set({
               status: 'reversed',
-              reversedByEntryId: reversingEntry.id,
+              reversedByEntryId: finalReversingEntry.id,
               reversalReason: cleanReason,
             })
             .where(
@@ -1106,7 +1114,7 @@ export function createLedgerRepository(database: LedgerDb = db) {
             ipAddress,
             metadata: {
               originalJournalId: existing.id,
-              reversingJournalId: reversingEntry.id,
+              reversingJournalId: finalReversingEntry.id,
               reversesEntryId: existing.id,
               idempotencyKey: cleanRevKey ?? null,
               reason: cleanReason,
@@ -1115,7 +1123,7 @@ export function createLedgerRepository(database: LedgerDb = db) {
 
           return {
             originalEntry: markedOriginal[0],
-            reversingEntry,
+            reversingEntry: finalReversingEntry,
             idempotentReplay: false,
           };
         })
