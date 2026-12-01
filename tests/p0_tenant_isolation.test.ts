@@ -118,6 +118,7 @@ async function createTenantIsolatedTestPg() {
       approved_by TEXT,
       posted_at TIMESTAMP,
       reversed_by_entry_id INTEGER,
+      reverses_entry_id INTEGER,
       reversal_reason TEXT,
       idempotency_key TEXT NOT NULL,
       payload_hash TEXT NOT NULL,
@@ -133,6 +134,7 @@ async function createTenantIsolatedTestPg() {
       user_id INTEGER NOT NULL REFERENCES users(id),
       tenant_id TEXT NOT NULL,
       account_number TEXT NOT NULL,
+      currency TEXT NOT NULL DEFAULT 'USD',
       debit_minor BIGINT NOT NULL DEFAULT 0,
       credit_minor BIGINT NOT NULL DEFAULT 0,
       CONSTRAINT fk_journal_lines_tenant_entry FOREIGN KEY (tenant_id, journal_id)

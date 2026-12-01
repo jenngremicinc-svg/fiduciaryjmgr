@@ -42,6 +42,7 @@ import {
 import { createAuditRepository } from './src/db/auditRepository.ts';
 import { createAuthorizationService } from './src/services/authorizationService.ts';
 import { createApprovalService } from './src/services/approvalService.ts';
+import { createFxWorkflowService } from './src/services/fxWorkflowService.ts';
 import { StripeWebhookController } from './src/controllers/StripeWebhookController.ts';
 import {
   SigningWebhookService,
@@ -114,6 +115,7 @@ export async function createServerApp(
   const audit = createAuditRepository(database);
   const authorization = createAuthorizationService(database);
   const approval = createApprovalService(database);
+  const fxWorkflow = createFxWorkflowService(database);
   const requireAuth = createRequireAuth(options.tokenVerifier);
   const includeVite = options.includeVite ?? true;
 
@@ -608,6 +610,61 @@ export async function createServerApp(
     }
   });
 
+  app.patch('/api/ledger/accounts/:accountNumber/status', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user?.uid;
+      if (!uid) {
+        return res.status(401).json({ error: 'Unauthorized: Missing UID' });
+      }
+      const tenantId = resolveRequestedTenantId(req);
+      await authorization.authorizeOperation({
+        uid,
+        email: req.user?.email || '',
+        tenantId,
+        permission: 'LEDGER_ACCOUNT_WRITE',
+        ipAddress: req.ip || '127.0.0.1',
+        resource: `PATCH /api/ledger/accounts/${req.params.accountNumber}/status`,
+        auditDecision: true,
+      });
+
+      const { status, reason } = req.body ?? {};
+      if ((status !== 'active' && status !== 'frozen') || typeof reason !== 'string') {
+        return res.status(400).json({ error: 'Invalid account status update payload.' });
+      }
+
+      const account = await ledger.updateLedgerAccountStatusInDb(
+        uid,
+        req.user?.email || '',
+        tenantId,
+        req.params.accountNumber,
+        status,
+        reason,
+        req.ip || '127.0.0.1'
+      );
+
+      return res.status(200).json({ account });
+    } catch (error: unknown) {
+      if (error instanceof TenantRequestError) {
+        return res.status(400).json({ error: error.message });
+      }
+      if (error instanceof TenantAuthorizationError) {
+        return res.status(403).json({ error: error.message });
+      }
+      if (error instanceof LedgerNotFoundError) {
+        return res.status(404).json({ error: error.message });
+      }
+      if (error instanceof LedgerValidationError) {
+        return res.status(400).json({ error: error.message });
+      }
+      if (error instanceof LedgerConflictError) {
+        return res.status(409).json({ error: error.message });
+      }
+      const message =
+        error instanceof Error ? error.message : 'Failed to update ledger account status';
+      return res.status(500).json({ error: message });
+    }
+  });
+
   app.get('/api/ledger/entries', requireAuth, async (req: AuthRequest, res) => {
     try {
       const uid = req.user?.uid;
@@ -705,6 +762,31 @@ export async function createServerApp(
         return res.status(400).json({ error: 'Invalid journal entry submission payload.' });
       }
 
+      const parsedInputLines = lines.map((l: Record<string, unknown>) => {
+        const rawDebit = l?.debit;
+        const rawCredit = l?.credit;
+        if (
+          (rawDebit !== undefined && typeof rawDebit !== 'string' && typeof rawDebit !== 'number') ||
+          (rawCredit !== undefined && typeof rawCredit !== 'string' && typeof rawCredit !== 'number')
+        ) {
+          throw new LedgerValidationError(
+            'Journal line debit and credit must be decimal strings or finite numbers.'
+          );
+        }
+        if (l?.currency !== undefined && typeof l.currency !== 'string') {
+          throw new LedgerValidationError('Journal line currency must be a string.');
+        }
+        return {
+          accountNumber:
+            typeof l?.accountNumber === 'string'
+              ? l.accountNumber
+              : String(l?.accountNumber || ''),
+          debit: rawDebit ?? '0',
+          credit: rawCredit ?? '0',
+          currency: typeof l?.currency === 'string' ? l.currency : undefined,
+        };
+      });
+
       const result = await ledger.submitLedgerEntryInDb(
         uid,
         req.user?.email || '',
@@ -714,11 +796,7 @@ export async function createServerApp(
           description,
           currency: typeof currency === 'string' ? currency : 'USD',
           idempotencyKey,
-          lines: lines.map((l: Record<string, unknown>) => ({
-            accountNumber: String(l?.accountNumber || ''),
-            debit: Number(l?.debit ?? 0),
-            credit: Number(l?.credit ?? 0),
-          })),
+          lines: parsedInputLines,
         },
         req.ip || '127.0.0.1'
       );
@@ -803,6 +881,23 @@ export async function createServerApp(
       }
 
       const reason = typeof req.body?.reason === 'string' ? req.body.reason : '';
+      const rawHeaderKey = req.header('idempotency-key');
+      const rawBodyKey = req.body?.idempotencyKey;
+      if (rawBodyKey !== undefined && typeof rawBodyKey !== 'string') {
+        return res.status(400).json({ error: 'Invalid reversal idempotencyKey.' });
+      }
+      if (rawHeaderKey && rawBodyKey && rawHeaderKey.trim() !== rawBodyKey.trim()) {
+        return res
+          .status(400)
+          .json({ error: 'Conflicting idempotencyKey values in header and body.' });
+      }
+      const idempotencyKey =
+        typeof rawBodyKey === 'string'
+          ? rawBodyKey
+          : typeof rawHeaderKey === 'string'
+            ? rawHeaderKey
+            : undefined;
+
       const result = await approval.reverseEntry({
         uid,
         email: req.user?.email || '',
@@ -810,6 +905,7 @@ export async function createServerApp(
         entryId,
         reason,
         ipAddress: req.ip || '127.0.0.1',
+        idempotencyKey,
       });
       return res.json(result);
     } catch (error: unknown) {
@@ -833,6 +929,82 @@ export async function createServerApp(
       }
       const message =
         error instanceof Error ? error.message : 'Failed to reverse ledger entry';
+      return res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/ledger/fx-settlement', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user?.uid;
+      if (!uid) {
+        return res.status(401).json({ error: 'Unauthorized: Missing UID' });
+      }
+      const tenantId = resolveRequestedTenantId(req);
+
+      const {
+        idempotencyKey,
+        authorizationRef,
+        description,
+        sourceCurrency,
+        targetCurrency,
+        sourceAmount,
+        fxRate,
+        sourceDebitAccount,
+        fxClearingSourceAccount,
+        fxClearingTargetAccount,
+        targetCreditAccount,
+      } = req.body ?? {};
+
+      if (
+        typeof idempotencyKey !== 'string' ||
+        typeof authorizationRef !== 'string' ||
+        typeof description !== 'string' ||
+        typeof sourceCurrency !== 'string' ||
+        typeof targetCurrency !== 'string' ||
+        (typeof sourceAmount !== 'string' && typeof sourceAmount !== 'number') ||
+        typeof fxRate !== 'string' ||
+        typeof sourceDebitAccount !== 'string' ||
+        typeof fxClearingSourceAccount !== 'string' ||
+        typeof fxClearingTargetAccount !== 'string' ||
+        typeof targetCreditAccount !== 'string'
+      ) {
+        return res.status(400).json({ error: 'Invalid FX settlement payload.' });
+      }
+
+      const result = await fxWorkflow.executeFxSettlement({
+        uid,
+        email: req.user?.email || '',
+        tenantId,
+        ipAddress: req.ip || '127.0.0.1',
+        idempotencyKey,
+        authorizationRef,
+        description,
+        sourceCurrency,
+        targetCurrency,
+        sourceAmount,
+        fxRate,
+        sourceDebitAccount,
+        fxClearingSourceAccount,
+        fxClearingTargetAccount,
+        targetCreditAccount,
+      });
+
+      return res.status(201).json(result);
+    } catch (error: unknown) {
+      if (error instanceof TenantRequestError) {
+        return res.status(400).json({ error: error.message });
+      }
+      if (error instanceof TenantAuthorizationError) {
+        return res.status(403).json({ error: error.message });
+      }
+      if (error instanceof LedgerValidationError) {
+        return res.status(400).json({ error: error.message });
+      }
+      if (error instanceof LedgerConflictError) {
+        return res.status(409).json({ error: error.message });
+      }
+      const message =
+        error instanceof Error ? error.message : 'Failed to execute FX settlement';
       return res.status(500).json({ error: message });
     }
   });

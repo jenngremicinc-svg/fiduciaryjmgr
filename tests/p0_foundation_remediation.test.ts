@@ -105,6 +105,7 @@ async function createTestPgEnvironment() {
       approved_by TEXT,
       posted_at TIMESTAMP,
       reversed_by_entry_id INTEGER,
+      reverses_entry_id INTEGER,
       reversal_reason TEXT,
       idempotency_key TEXT NOT NULL,
       payload_hash TEXT NOT NULL,
@@ -119,6 +120,7 @@ async function createTestPgEnvironment() {
       user_id INTEGER NOT NULL REFERENCES users(id),
       tenant_id TEXT NOT NULL,
       account_number TEXT NOT NULL,
+      currency TEXT NOT NULL DEFAULT 'USD',
       debit_minor BIGINT NOT NULL DEFAULT 0,
       credit_minor BIGINT NOT NULL DEFAULT 0
     );
@@ -446,6 +448,21 @@ test('P0-03: Strict tenant isolation rejects cross-tenant reads, mutations, appr
         reason: 'Seed tenant approver',
         ipAddress: '127.0.0.1',
       });
+
+      await ledgerRepo.createLedgerAccountInDb(
+        opUid,
+        opEmail,
+        tenant,
+        { accountNumber: '1010', name: 'Trust Cash', type: 'asset', currency: 'USD', status: 'active' },
+        '127.0.0.1'
+      );
+      await ledgerRepo.createLedgerAccountInDb(
+        opUid,
+        opEmail,
+        tenant,
+        { accountNumber: '3010', name: 'Trust Principal', type: 'equity', currency: 'USD', status: 'active' },
+        '127.0.0.1'
+      );
       void opToken;
     }
 
@@ -600,6 +617,22 @@ test('P0-04: Precision bounds, frozen account guard, concurrent idempotency & co
       }),
     });
     assert.equal(activeAcct.status, 201);
+
+    const creditAcct = await fetch(`${baseUrl}/api/ledger/accounts`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer token-op-alpha',
+        'Content-Type': 'application/json',
+        'x-tenant-id': 'tenant-alpha',
+      },
+      body: JSON.stringify({
+        accountNumber: '3010',
+        name: 'Trust Principal',
+        type: 'equity',
+        status: 'active',
+      }),
+    });
+    assert.equal(creditAcct.status, 201);
 
     const frozenAcct = await fetch(`${baseUrl}/api/ledger/accounts`, {
       method: 'POST',
@@ -820,6 +853,22 @@ test('P0-A2: Role capability matrix, reversal preservation, atomic transaction r
       ipAddress: '127.0.0.1',
     });
 
+    const ledgerRepo = createLedgerRepository(pgDb);
+    await ledgerRepo.createLedgerAccountInDb(
+      'uid-op-a',
+      'op.a@trust.test',
+      'tenant-alpha',
+      { accountNumber: '1010', name: 'Trust Cash', type: 'asset', currency: 'USD', status: 'active' },
+      '127.0.0.1'
+    );
+    await ledgerRepo.createLedgerAccountInDb(
+      'uid-op-a',
+      'op.a@trust.test',
+      'tenant-alpha',
+      { accountNumber: '3010', name: 'Trust Principal', type: 'equity', currency: 'USD', status: 'active' },
+      '127.0.0.1'
+    );
+
     const entryPayload = {
       entryNumber: 'JE-LIFE-100',
       description: 'Trust principal distribution',
@@ -1024,6 +1073,22 @@ test('P0-A2 Auth Controls: blocks claim-based privilege elevation, enforces SoD 
       },
     });
     assert.equal(claimBypassRes.status, 403);
+
+    const ledgerRepo = createLedgerRepository(pgDb);
+    await ledgerRepo.createLedgerAccountInDb(
+      'uid-admin-a',
+      'admin.a@trust.test',
+      'tenant-alpha',
+      { accountNumber: '1010', name: 'Trust Cash', type: 'asset', currency: 'USD', status: 'active' },
+      '127.0.0.1'
+    );
+    await ledgerRepo.createLedgerAccountInDb(
+      'uid-admin-a',
+      'admin.a@trust.test',
+      'tenant-alpha',
+      { accountNumber: '3010', name: 'Trust Principal', type: 'equity', currency: 'USD', status: 'active' },
+      '127.0.0.1'
+    );
 
     // 2. Self-approval blocked by Separation of Duties even for FIDUCIARY_ADMIN (AUTH-09)
     const adminSubmitRes = await fetch(`${baseUrl}/api/ledger/entries`, {

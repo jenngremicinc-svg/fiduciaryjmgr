@@ -2,26 +2,30 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * Cloud SQL Transactional Financial Ledger Repository (FND-02, FND-05, FND-06 / P0-01..P0-05)
+ * Cloud SQL Transactional Financial Ledger Repository (FND-02, FND-05, FND-06 / P0-01..P0-05 / P0-A4)
  * Authoritative PostgreSQL persistence pathway:
  * - Explicit tenantId scoping on every read, write, account check, approval, and reversal
- * - Exact integer minor-unit fixed-point arithmetic (10^-4 scale, MAX_SAFE_MONETARY_AMOUNT)
- * - Transaction advisory locking + composite (tenant_id, idempotency_key) unique index
- * - Frozen-account rejection & atomic append-only audit trail
+ * - Exact BigInt minor-unit fixed-point arithmetic (10^-4 scale) with zero float rounding
+ * - Deterministic sorted account row-level locking (SELECT ... FOR UPDATE)
+ * - Bounded retry on PostgreSQL 40P01 deadlock / 40001 serialization failure
+ * - ISO-4217 currency allowlist & line/account currency compatibility enforcement
+ * - Immutable posted entries with DB-enforced reverses_entry_id & reversal idempotency
  * - Durable rejection/failure audit logging committed independently of rolled-back writes
  */
 
-import { and, desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, desc, eq, sql } from 'drizzle-orm';
 import type { PgDatabase, PgQueryResultHKT } from 'drizzle-orm/pg-core';
 import { db } from './index.ts';
 import * as schema from './schema.ts';
 import {
+  assertSupportedCurrency,
   fromMinorUnits,
+  fromMinorUnitsExact,
   journalLines,
   ledgerAccounts,
   ledgerEntries,
-  toMinorUnits,
-  validateJournalBalance,
+  parseAuthoritativeMonetaryInput,
+  validateJournalBalanceExact,
 } from './schema.ts';
 import { createUserRepository } from './users.ts';
 import {
@@ -76,13 +80,15 @@ export interface SubmitLedgerEntryInput {
   idempotencyKey: string;
   lines: Array<{
     accountNumber: string;
-    debit: number;
-    credit: number;
+    debit: string | number;
+    credit: string | number;
+    currency?: string;
   }>;
 }
 
 const VALID_ACCOUNT_TYPES = ['asset', 'liability', 'equity', 'revenue', 'expense'] as const;
 const VALID_ACCOUNT_STATUSES = ['active', 'frozen'] as const;
+const MAX_SAFE_JS_MINOR_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
 async function sha256Hex(input: string): Promise<string> {
   const bytes = new TextEncoder().encode(input);
@@ -92,22 +98,72 @@ async function sha256Hex(input: string): Promise<string> {
     .join('');
 }
 
-function isUniqueConstraintError(error: unknown): boolean {
-  if (!error || typeof error !== 'object') return false;
+function getPgErrorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== 'object') return undefined;
   const record = error as { code?: string; cause?: { code?: string } };
-  return record.code === '23505' || record.cause?.code === '23505';
+  return record.code || record.cause?.code;
+}
+
+function isUniqueConstraintError(error: unknown): boolean {
+  return getPgErrorCode(error) === '23505';
+}
+
+function isRetryablePgConcurrencyError(error: unknown): boolean {
+  const code = getPgErrorCode(error);
+  return code === '40P01' || code === '40001';
+}
+
+async function withSerializableRetry<T>(
+  operation: () => Promise<T>,
+  maxAttempts = 3
+): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await operation();
+    } catch (error) {
+      lastError = error;
+      if (isRetryablePgConcurrencyError(error)) {
+        if (attempt < maxAttempts) {
+          await new Promise(resolve => setTimeout(resolve, 10 * attempt));
+          continue;
+        }
+        throw new LedgerConflictError(
+          'Concurrent transaction contention persisted after bounded retries; please retry.'
+        );
+      }
+      throw error;
+    }
+  }
+  throw lastError;
+}
+
+function serializeJournalLineForApi(l: typeof journalLines.$inferSelect) {
+  const absDebit = l.debitMinor < 0n ? -l.debitMinor : l.debitMinor;
+  const absCredit = l.creditMinor < 0n ? -l.creditMinor : l.creditMinor;
+  return {
+    ...l,
+    debitMinor: l.debitMinor.toString(),
+    creditMinor: l.creditMinor.toString(),
+    debitExact: fromMinorUnitsExact(l.debitMinor),
+    creditExact: fromMinorUnitsExact(l.creditMinor),
+    debit: absDebit <= MAX_SAFE_JS_MINOR_BIGINT ? fromMinorUnits(l.debitMinor) : null,
+    credit: absCredit <= MAX_SAFE_JS_MINOR_BIGINT ? fromMinorUnits(l.creditMinor) : null,
+  };
 }
 
 function canonicalPayloadForEntry(tenantId: string, input: SubmitLedgerEntryInput): string {
+  const entryCurrency = assertSupportedCurrency(input.currency || 'USD');
   return JSON.stringify({
     tenantId,
     entryNumber: input.entryNumber.trim(),
     description: input.description.trim(),
-    currency: (input.currency || 'USD').trim().toUpperCase(),
+    currency: entryCurrency,
     lines: input.lines.map(l => ({
       accountNumber: l.accountNumber.trim(),
-      debitMinor: toMinorUnits(l.debit),
-      creditMinor: toMinorUnits(l.credit),
+      currency: l.currency ? assertSupportedCurrency(l.currency) : entryCurrency,
+      debitMinor: parseAuthoritativeMonetaryInput(l.debit).toString(),
+      creditMinor: parseAuthoritativeMonetaryInput(l.credit).toString(),
     })),
   });
 }
@@ -216,7 +272,6 @@ export function createLedgerRepository(database: LedgerDb = db) {
   ) {
     const accountNumber = (input.accountNumber || '').trim();
     const name = (input.name || '').trim();
-    const currency = (input.currency || 'USD').trim().toUpperCase();
     const status = input.status ?? 'active';
 
     if (!accountNumber || accountNumber.length < 2 || accountNumber.length > 32) {
@@ -228,9 +283,16 @@ export function createLedgerRepository(database: LedgerDb = db) {
     if (!VALID_ACCOUNT_TYPES.includes(input.type)) {
       throw new LedgerValidationError(`Invalid ledger account type: ${String(input.type)}`);
     }
-    if (!/^[A-Z]{3}$/.test(currency)) {
-      throw new LedgerValidationError(`Invalid ISO-4217 currency code: ${String(input.currency)}`);
+
+    let currency: string;
+    try {
+      currency = assertSupportedCurrency(input.currency || 'USD');
+    } catch (err) {
+      throw new LedgerValidationError(
+        err instanceof Error ? err.message : `Invalid ISO-4217 currency code: ${String(input.currency)}`
+      );
     }
+
     if (!VALID_ACCOUNT_STATUSES.includes(status)) {
       throw new LedgerValidationError(`Invalid account status: ${String(status)}`);
     }
@@ -268,6 +330,7 @@ export function createLedgerRepository(database: LedgerDb = db) {
           metadata: {
             accountId: account.id,
             accountNumber: account.accountNumber,
+            currency: account.currency,
             type: account.type,
             status: account.status,
           },
@@ -297,6 +360,96 @@ export function createLedgerRepository(database: LedgerDb = db) {
     }
   }
 
+  async function updateLedgerAccountStatusInDb(
+    uid: string,
+    email: string,
+    tenantId: string,
+    accountNumber: string,
+    status: 'active' | 'frozen',
+    reason: string,
+    ipAddress: string
+  ) {
+    const cleanAcct = (accountNumber || '').trim();
+    const cleanReason = (reason || '').trim();
+    if (!cleanAcct || cleanAcct.length < 2 || cleanAcct.length > 32) {
+      throw new LedgerValidationError('Valid accountNumber is required.');
+    }
+    if (!VALID_ACCOUNT_STATUSES.includes(status)) {
+      throw new LedgerValidationError(`Invalid account status: ${String(status)}`);
+    }
+    if (cleanReason.length < 3) {
+      throw new LedgerValidationError('Account status change requires a documented reason (>= 3 characters).');
+    }
+
+    const owner = await userRepo.getOrCreateUser(uid, email);
+
+    try {
+      return await withSerializableRetry(() =>
+        database.transaction(async tx => {
+          await tx.execute(
+            sql`SELECT set_config('app.current_tenant_id', ${tenantId}, true)`
+          );
+
+          const rows = await tx
+            .select()
+            .from(ledgerAccounts)
+            .where(
+              and(
+                eq(ledgerAccounts.tenantId, tenantId),
+                eq(ledgerAccounts.accountNumber, cleanAcct)
+              )
+            )
+            .for('update')
+            .limit(1);
+
+          if (rows.length === 0) {
+            throw new LedgerNotFoundError(`Account "${cleanAcct}" does not exist in tenant.`);
+          }
+
+          const existing = rows[0];
+          const updated = await tx
+            .update(ledgerAccounts)
+            .set({ status })
+            .where(
+              and(
+                eq(ledgerAccounts.id, existing.id),
+                eq(ledgerAccounts.tenantId, tenantId)
+              )
+            )
+            .returning();
+
+          await appendAuditRecordWithExecutor(tx, {
+            userId: owner.id,
+            trustId: tenantId,
+            actorId: uid,
+            actorName: email || uid,
+            action: status === 'frozen' ? 'LEDGER_ACCOUNT_FROZEN' : 'LEDGER_ACCOUNT_ACTIVATED',
+            ipAddress,
+            metadata: {
+              accountId: existing.id,
+              accountNumber: existing.accountNumber,
+              previousStatus: existing.status,
+              newStatus: status,
+              reason: cleanReason,
+            },
+          });
+
+          return updated[0];
+        })
+      );
+    } catch (error) {
+      if (
+        error instanceof LedgerNotFoundError ||
+        error instanceof LedgerValidationError ||
+        error instanceof LedgerConflictError
+      ) {
+        throw error;
+      }
+      console.error('Database ledger account status update failed:', error);
+      throw new Error('Failed to update ledger account status.', { cause: error });
+    }
+  }
+
   async function listTenantLedgerEntries(tenantId: string) {
     try {
       return await database
@@ -311,6 +464,7 @@ export function createLedgerRepository(database: LedgerDb = db) {
           approvedBy: ledgerEntries.approvedBy,
           postedAt: ledgerEntries.postedAt,
           reversedByEntryId: ledgerEntries.reversedByEntryId,
+          reversesEntryId: ledgerEntries.reversesEntryId,
           reversalReason: ledgerEntries.reversalReason,
           idempotencyKey: ledgerEntries.idempotencyKey,
           payloadHash: ledgerEntries.payloadHash,
@@ -344,11 +498,7 @@ export function createLedgerRepository(database: LedgerDb = db) {
 
     return {
       entry: entries[0],
-      lines: lines.map(l => ({
-        ...l,
-        debit: fromMinorUnits(l.debitMinor),
-        credit: fromMinorUnits(l.creditMinor),
-      })),
+      lines: lines.map(serializeJournalLineForApi),
     };
   }
 
@@ -381,10 +531,15 @@ export function createLedgerRepository(database: LedgerDb = db) {
       throw new LedgerValidationError(reason);
     };
 
-    const currency = (input.currency || 'USD').trim().toUpperCase();
-    if (!/^[A-Z]{3}$/.test(currency)) {
-      await failValidation(`Invalid ISO-4217 currency code: ${input.currency}`);
+    let currency!: string;
+    try {
+      currency = assertSupportedCurrency(input.currency || 'USD');
+    } catch (err) {
+      await failValidation(
+        err instanceof Error ? err.message : `Invalid ISO-4217 currency code: ${input.currency}`
+      );
     }
+
     if (cleanKey.length < 3 || cleanKey.length > 128) {
       await failValidation('An idempotencyKey (3–128 characters) is required.');
     }
@@ -394,19 +549,47 @@ export function createLedgerRepository(database: LedgerDb = db) {
     if (!Array.isArray(input.lines) || input.lines.length < 2) {
       await failValidation('At least two journal lines are required.');
     }
+
     for (const line of input.lines) {
       if (!line.accountNumber || line.accountNumber.trim().length < 2) {
         await failValidation('Each journal line must specify a valid accountNumber.');
       }
+      if (line.currency !== undefined) {
+        let lineCurrency!: string;
+        try {
+          lineCurrency = assertSupportedCurrency(line.currency);
+        } catch (err) {
+          await failValidation(
+            err instanceof Error ? err.message : `Invalid line currency: ${line.currency}`
+          );
+        }
+        if (lineCurrency !== currency) {
+          await failValidation(
+            `Currency mismatch: line account "${line.accountNumber.trim()}" currency ${lineCurrency} does not match entry currency ${currency}.`
+          );
+        }
+      }
     }
 
-    let balanceCheck!: ReturnType<typeof validateJournalBalance>;
+    let balanceCheck!: ReturnType<typeof validateJournalBalanceExact>;
+    let parsedLines!: Array<{
+      accountNumber: string;
+      currency: string;
+      debitMinor: bigint;
+      creditMinor: bigint;
+    }>;
     let payloadHash!: string;
     try {
-      balanceCheck = validateJournalBalance(input.lines);
+      balanceCheck = validateJournalBalanceExact(input.lines);
       if (!balanceCheck.isValid) {
         await failValidation(balanceCheck.error || 'Journal entry is unbalanced.');
       }
+      parsedLines = input.lines.map(l => ({
+        accountNumber: l.accountNumber.trim(),
+        currency,
+        debitMinor: parseAuthoritativeMonetaryInput(l.debit),
+        creditMinor: parseAuthoritativeMonetaryInput(l.credit),
+      }));
       payloadHash = await sha256Hex(canonicalPayloadForEntry(tenantId, input));
     } catch (error) {
       if (error instanceof LedgerValidationError) throw error;
@@ -416,91 +599,94 @@ export function createLedgerRepository(database: LedgerDb = db) {
     }
 
     const uniqueAccountNumbers = Array.from(
-      new Set(input.lines.map(l => l.accountNumber.trim()))
+      new Set(parsedLines.map(l => l.accountNumber))
     );
 
     try {
-      return await database.transaction(async tx => {
-        await tx.execute(
-          sql`SELECT set_config('app.current_tenant_id', ${tenantId}, true)`
-        );
-        const lockKey = `idem:${tenantId}::${cleanKey}`;
-        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`);
+      return await withSerializableRetry(() =>
+        database.transaction(async tx => {
+          await tx.execute(
+            sql`SELECT set_config('app.current_tenant_id', ${tenantId}, true)`
+          );
+          const lockKey = `idem:${tenantId}::${cleanKey}`;
+          await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`);
 
-        const existingByKey = await tx
-          .select()
-          .from(ledgerEntries)
-          .where(
-            and(
-              eq(ledgerEntries.tenantId, tenantId),
-              eq(ledgerEntries.idempotencyKey, cleanKey)
+          const existingByKey = await tx
+            .select()
+            .from(ledgerEntries)
+            .where(
+              and(
+                eq(ledgerEntries.tenantId, tenantId),
+                eq(ledgerEntries.idempotencyKey, cleanKey)
+              )
             )
-          )
-          .limit(1);
+            .limit(1);
 
-        if (existingByKey.length > 0) {
-          if (existingByKey[0].payloadHash !== payloadHash) {
-            throw new LedgerConflictError(
-              'Idempotency conflict: payload differs from original submission.'
-            );
+          if (existingByKey.length > 0) {
+            if (existingByKey[0].payloadHash !== payloadHash) {
+              throw new LedgerConflictError(
+                'Idempotency conflict: payload differs from original submission.'
+              );
+            }
+            return { entry: existingByKey[0], idempotentReplay: true };
           }
-          return { entry: existingByKey[0], idempotentReplay: true };
-        }
 
-        await lockAccountsDeterministically(tx, tenantId, uniqueAccountNumbers, currency);
+          await lockAccountsDeterministically(tx, tenantId, uniqueAccountNumbers, currency);
 
-        const createdAtIso = new Date().toISOString();
-        const entryHash = await sha256Hex(
-          `${tenantId}|${entryNumber}|${payloadHash}|${createdAtIso}`
-        );
+          const createdAtIso = new Date().toISOString();
+          const entryHash = await sha256Hex(
+            `${tenantId}|${entryNumber}|${payloadHash}|${createdAtIso}`
+          );
 
-        const insertedEntries = await tx
-          .insert(ledgerEntries)
-          .values({
+          const insertedEntries = await tx
+            .insert(ledgerEntries)
+            .values({
+              userId: owner.id,
+              tenantId,
+              entryNumber,
+              description: input.description.trim(),
+              currency,
+              status: 'pending_approval',
+              actorId: uid,
+              idempotencyKey: cleanKey,
+              payloadHash,
+              entryHash,
+            })
+            .returning();
+
+          const entry = insertedEntries[0];
+
+          await tx.insert(journalLines).values(
+            parsedLines.map(l => ({
+              journalId: entry.id,
+              userId: owner.id,
+              tenantId,
+              accountNumber: l.accountNumber,
+              currency: l.currency,
+              debitMinor: l.debitMinor,
+              creditMinor: l.creditMinor,
+            }))
+          );
+
+          await appendAuditRecordWithExecutor(tx, {
             userId: owner.id,
-            tenantId,
-            entryNumber,
-            description: input.description.trim(),
-            currency,
-            status: 'pending_approval',
+            trustId: tenantId,
             actorId: uid,
-            idempotencyKey: cleanKey,
-            payloadHash,
-            entryHash,
-          })
-          .returning();
+            actorName: email || uid,
+            action: 'LEDGER_ENTRY_SUBMITTED',
+            ipAddress,
+            metadata: {
+              journalId: entry.id,
+              entryNumber: entry.entryNumber,
+              currency: entry.currency,
+              totalDebit: balanceCheck.totalDebitExact,
+              payloadHash: entry.payloadHash,
+            },
+          });
 
-        const entry = insertedEntries[0];
-
-        await tx.insert(journalLines).values(
-          input.lines.map(l => ({
-            journalId: entry.id,
-            userId: owner.id,
-            tenantId,
-            accountNumber: l.accountNumber.trim(),
-            debitMinor: toMinorUnits(l.debit),
-            creditMinor: toMinorUnits(l.credit),
-          }))
-        );
-
-        await appendAuditRecordWithExecutor(tx, {
-          userId: owner.id,
-          trustId: tenantId,
-          actorId: uid,
-          actorName: email || uid,
-          action: 'LEDGER_ENTRY_SUBMITTED',
-          ipAddress,
-          metadata: {
-            journalId: entry.id,
-            entryNumber: entry.entryNumber,
-            currency: entry.currency,
-            totalDebit: balanceCheck.totalDebit,
-            payloadHash: entry.payloadHash,
-          },
-        });
-
-        return { entry, idempotentReplay: false };
-      });
+          return { entry, idempotentReplay: false };
+        })
+      );
     } catch (error) {
       if (isUniqueConstraintError(error)) {
         const existing = await database
@@ -571,97 +757,118 @@ export function createLedgerRepository(database: LedgerDb = db) {
     const owner = await userRepo.getOrCreateUser(uid, email);
 
     try {
-      return await database.transaction(async tx => {
-        await tx.execute(
-          sql`SELECT set_config('app.current_tenant_id', ${tenantId}, true)`
-        );
-        const lockKey = `entry:${tenantId}:${entryId}`;
-        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`);
-
-        const rows = await tx
-          .select()
-          .from(ledgerEntries)
-          .where(and(eq(ledgerEntries.id, entryId), eq(ledgerEntries.tenantId, tenantId)))
-          .limit(1);
-
-        if (rows.length === 0) {
-          throw new LedgerNotFoundError('Journal entry not found.');
-        }
-
-        const existing = rows[0];
-        if (existing.actorId === uid) {
-          throw new SeparationOfDutiesError(
-            'Forbidden: Separation of duties prohibits the submitter from approving their own journal entry.'
+      return await withSerializableRetry(() =>
+        database.transaction(async tx => {
+          await tx.execute(
+            sql`SELECT set_config('app.current_tenant_id', ${tenantId}, true)`
           );
-        }
-        if (existing.status !== 'pending_approval') {
-          throw new LedgerConflictError(
-            `Cannot approve journal entry from state "${existing.status}".`
-          );
-        }
+          const lockKey = `entry:${tenantId}:${entryId}`;
+          await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`);
 
-        const lines = await tx
-          .select()
-          .from(journalLines)
-          .where(and(eq(journalLines.journalId, existing.id), eq(journalLines.tenantId, tenantId)));
+          const rows = await tx
+            .select()
+            .from(ledgerEntries)
+            .where(and(eq(ledgerEntries.id, entryId), eq(ledgerEntries.tenantId, tenantId)))
+            .for('update')
+            .limit(1);
 
-        const accountNumbers = Array.from(new Set(lines.map(l => l.accountNumber)));
-        if (accountNumbers.length > 0) {
+          if (rows.length === 0) {
+            throw new LedgerNotFoundError('Journal entry not found.');
+          }
+
+          const existing = rows[0];
+          if (existing.actorId === uid) {
+            throw new SeparationOfDutiesError(
+              'Forbidden: Separation of duties prohibits the submitter from approving their own journal entry.'
+            );
+          }
+          if (existing.status !== 'pending_approval') {
+            throw new LedgerConflictError(
+              `Cannot approve journal entry from state "${existing.status}".`
+            );
+          }
+
+          const lines = await tx
+            .select()
+            .from(journalLines)
+            .where(and(eq(journalLines.journalId, existing.id), eq(journalLines.tenantId, tenantId)));
+
+          if (lines.length < 2) {
+            throw new LedgerValidationError('Journal entry must contain at least two lines.');
+          }
+
+          for (const line of lines) {
+            if (line.currency !== existing.currency) {
+              throw new LedgerValidationError(
+                `Currency mismatch: line for account "${line.accountNumber}" uses ${line.currency}, entry requires ${existing.currency}.`
+              );
+            }
+          }
+
+          const accountNumbers = Array.from(new Set(lines.map(l => l.accountNumber)));
           await lockAccountsDeterministically(tx, tenantId, accountNumbers, existing.currency);
-        }
 
-        const balanceCheck = validateJournalBalance(
-          lines.map(l => ({
-            debit: fromMinorUnits(l.debitMinor),
-            credit: fromMinorUnits(l.creditMinor),
-          }))
-        );
-        if (!balanceCheck.isValid) {
-          throw new LedgerValidationError(balanceCheck.error || 'Unbalanced lines detected.');
-        }
+          let totalDebitMinor = 0n;
+          let totalCreditMinor = 0n;
+          for (const l of lines) {
+            if (l.debitMinor < 0n || l.creditMinor < 0n || (l.debitMinor > 0n && l.creditMinor > 0n)) {
+              throw new LedgerValidationError('Invalid journal line debit/credit invariant.');
+            }
+            totalDebitMinor += l.debitMinor;
+            totalCreditMinor += l.creditMinor;
+          }
 
-        const postedAt = new Date();
-        const postedHash = await sha256Hex(
-          `${existing.id}|${existing.payloadHash}|POSTED|${uid}|${postedAt.toISOString()}`
-        );
+          if (totalDebitMinor !== totalCreditMinor || totalDebitMinor <= 0n) {
+            throw new LedgerValidationError(
+              `Unbalanced journal: Total Debits ($${fromMinorUnitsExact(totalDebitMinor)}) must equal Total Credits ($${fromMinorUnitsExact(totalCreditMinor)}).`
+            );
+          }
 
-        const updated = await tx
-          .update(ledgerEntries)
-          .set({
-            status: 'posted',
-            approvedBy: uid,
-            postedAt,
-            entryHash: postedHash,
-          })
-          .where(
-            and(
-              eq(ledgerEntries.id, existing.id),
-              eq(ledgerEntries.tenantId, tenantId),
-              eq(ledgerEntries.status, 'pending_approval')
+          const postedAt = new Date();
+          const postedHash = await sha256Hex(
+            `${existing.id}|${existing.payloadHash}|POSTED|${uid}|${postedAt.toISOString()}`
+          );
+
+          const updated = await tx
+            .update(ledgerEntries)
+            .set({
+              status: 'posted',
+              approvedBy: uid,
+              postedAt,
+              entryHash: postedHash,
+            })
+            .where(
+              and(
+                eq(ledgerEntries.id, existing.id),
+                eq(ledgerEntries.tenantId, tenantId),
+                eq(ledgerEntries.status, 'pending_approval')
+              )
             )
-          )
-          .returning();
+            .returning();
 
-        if (updated.length === 0) {
-          throw new LedgerConflictError('Journal entry was modified concurrently.');
-        }
+          if (updated.length === 0) {
+            throw new LedgerConflictError('Journal entry was modified concurrently.');
+          }
 
-        await appendAuditRecordWithExecutor(tx, {
-          userId: owner.id,
-          trustId: tenantId,
-          actorId: uid,
-          actorName: email || uid,
-          action: 'LEDGER_ENTRY_POSTED',
-          ipAddress,
-          metadata: {
-            journalId: existing.id,
-            entryNumber: existing.entryNumber,
-            postedHash,
-          },
-        });
+          await appendAuditRecordWithExecutor(tx, {
+            userId: owner.id,
+            trustId: tenantId,
+            actorId: uid,
+            actorName: email || uid,
+            action: 'LEDGER_ENTRY_POSTED',
+            ipAddress,
+            metadata: {
+              journalId: existing.id,
+              entryNumber: existing.entryNumber,
+              currency: existing.currency,
+              totalDebit: fromMinorUnitsExact(totalDebitMinor),
+              postedHash,
+            },
+          });
 
-        return updated[0];
-      });
+          return updated[0];
+        })
+      );
     } catch (error) {
       const reason = error instanceof Error ? error.message : 'Failed to approve ledger entry.';
       await recordRejectedLedgerAuditSafe({
@@ -696,11 +903,13 @@ export function createLedgerRepository(database: LedgerDb = db) {
     tenantId: string,
     entryId: number,
     reason: string,
-    ipAddress: string
+    ipAddress: string,
+    idempotencyKey?: string
   ) {
     const owner = await userRepo.getOrCreateUser(uid, email);
+    const cleanReason = (reason || '').trim();
 
-    if (!reason || reason.trim().length < 5) {
+    if (cleanReason.length < 5) {
       const msg = 'Reversal requires a documented reason (>= 5 characters).';
       await recordRejectedLedgerAuditSafe({
         userId: owner.id,
@@ -714,112 +923,218 @@ export function createLedgerRepository(database: LedgerDb = db) {
       throw new LedgerValidationError(msg);
     }
 
-    try {
-      return await database.transaction(async tx => {
-        await tx.execute(
-          sql`SELECT set_config('app.current_tenant_id', ${tenantId}, true)`
-        );
-        const lockKey = `entry:${tenantId}:${entryId}`;
-        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`);
-
-        const rows = await tx
-          .select()
-          .from(ledgerEntries)
-          .where(and(eq(ledgerEntries.id, entryId), eq(ledgerEntries.tenantId, tenantId)))
-          .limit(1);
-
-        if (rows.length === 0) {
-          throw new LedgerNotFoundError('Journal entry not found.');
-        }
-
-        const existing = rows[0];
-        if (existing.status !== 'posted') {
-          throw new LedgerConflictError(
-            `Only posted entries can be reversed (current state: ${existing.status}).`
-          );
-        }
-
-        const originalLines = await tx
-          .select()
-          .from(journalLines)
-          .where(and(eq(journalLines.journalId, existing.id), eq(journalLines.tenantId, tenantId)));
-
-        const postedAt = new Date();
-        const reversingHash = await sha256Hex(
-          `REV|${existing.id}|${uid}|${postedAt.toISOString()}`
-        );
-
-        const reversingRows = await tx
-          .insert(ledgerEntries)
-          .values({
-            userId: owner.id,
-            tenantId,
-            entryNumber: `${existing.entryNumber}-REV`,
-            description: `Reversal of ${existing.entryNumber}: ${reason.trim()}`,
-            currency: existing.currency,
-            status: 'posted',
-            actorId: uid,
-            approvedBy: uid,
-            postedAt,
-            idempotencyKey: `rev::${existing.id}`,
-            payloadHash: existing.payloadHash,
-            entryHash: reversingHash,
-          })
-          .returning();
-
-        const reversingEntry = reversingRows[0];
-
-        await tx.insert(journalLines).values(
-          originalLines.map(l => ({
-            journalId: reversingEntry.id,
-            userId: owner.id,
-            tenantId,
-            accountNumber: l.accountNumber,
-            debitMinor: l.creditMinor,
-            creditMinor: l.debitMinor,
-          }))
-        );
-
-        const markedOriginal = await tx
-          .update(ledgerEntries)
-          .set({
-            status: 'reversed',
-            reversedByEntryId: reversingEntry.id,
-            reversalReason: reason.trim(),
-          })
-          .where(
-            and(
-              eq(ledgerEntries.id, existing.id),
-              eq(ledgerEntries.tenantId, tenantId),
-              eq(ledgerEntries.status, 'posted')
-            )
-          )
-          .returning();
-
-        if (markedOriginal.length === 0) {
-          throw new LedgerConflictError('Journal entry was already reversed concurrently.');
-        }
-
-        await appendAuditRecordWithExecutor(tx, {
+    let cleanRevKey: string | undefined;
+    if (idempotencyKey !== undefined) {
+      cleanRevKey = idempotencyKey.trim();
+      if (cleanRevKey.length < 3 || cleanRevKey.length > 128) {
+        const msg = 'Reversal idempotencyKey must be 3–128 characters.';
+        await recordRejectedLedgerAuditSafe({
           userId: owner.id,
-          trustId: tenantId,
-          actorId: uid,
-          actorName: email || uid,
-          action: 'LEDGER_ENTRY_REVERSED',
+          uid,
+          email,
+          tenantId,
+          action: 'LEDGER_REVERSAL_REJECTED',
           ipAddress,
-          metadata: {
-            originalJournalId: existing.id,
-            reversingJournalId: reversingEntry.id,
-            reason: reason.trim(),
-          },
+          metadata: { journalId: entryId, reason: msg },
         });
+        throw new LedgerValidationError(msg);
+      }
+    }
 
-        return {
-          originalEntry: markedOriginal[0],
-          reversingEntry,
-        };
-      });
+    const reversalPayloadHash = await sha256Hex(
+      JSON.stringify({ tenantId, entryId, reason: cleanReason })
+    );
+
+    try {
+      return await withSerializableRetry(() =>
+        database.transaction(async tx => {
+          await tx.execute(
+            sql`SELECT set_config('app.current_tenant_id', ${tenantId}, true)`
+          );
+          const lockKey = `entry:${tenantId}:${entryId}`;
+          await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`);
+
+          const rows = await tx
+            .select()
+            .from(ledgerEntries)
+            .where(and(eq(ledgerEntries.id, entryId), eq(ledgerEntries.tenantId, tenantId)))
+            .for('update')
+            .limit(1);
+
+          if (rows.length === 0) {
+            throw new LedgerNotFoundError('Journal entry not found.');
+          }
+
+          const existing = rows[0];
+          if (existing.status === 'reversed') {
+            if (cleanRevKey && existing.reversedByEntryId) {
+              const revRows = await tx
+                .select()
+                .from(ledgerEntries)
+                .where(
+                  and(
+                    eq(ledgerEntries.id, existing.reversedByEntryId),
+                    eq(ledgerEntries.tenantId, tenantId)
+                  )
+                )
+                .limit(1);
+
+              const expectedRevIdemKey = `rev::${existing.id}::${cleanRevKey}`;
+              if (revRows.length > 0 && revRows[0].idempotencyKey === expectedRevIdemKey) {
+                if (revRows[0].payloadHash === reversalPayloadHash) {
+                  return {
+                    originalEntry: existing,
+                    reversingEntry: revRows[0],
+                    idempotentReplay: true,
+                  };
+                }
+                throw new LedgerConflictError(
+                  'Reversal idempotency conflict: payload differs from original reversal.'
+                );
+              }
+            }
+
+            throw new LedgerConflictError(
+              `Only posted entries can be reversed (current state: ${existing.status}).`
+            );
+          }
+
+          if (existing.status !== 'posted') {
+            throw new LedgerConflictError(
+              `Only posted entries can be reversed (current state: ${existing.status}).`
+            );
+          }
+
+          const originalLines = await tx
+            .select()
+            .from(journalLines)
+            .where(and(eq(journalLines.journalId, existing.id), eq(journalLines.tenantId, tenantId)));
+
+          const accountNumbers = Array.from(new Set(originalLines.map(l => l.accountNumber)));
+          if (accountNumbers.length > 0) {
+            await lockAccountsDeterministically(tx, tenantId, accountNumbers, existing.currency);
+          }
+
+          const postedAt = new Date();
+          const reversingHash = await sha256Hex(
+            `REV|${existing.id}|${uid}|${reversalPayloadHash}|${postedAt.toISOString()}`
+          );
+          const storedIdempotencyKey = cleanRevKey
+            ? `rev::${existing.id}::${cleanRevKey}`
+            : `rev::${existing.id}`;
+
+          const reversingRows = await tx
+            .insert(ledgerEntries)
+            .values({
+              userId: owner.id,
+              tenantId,
+              entryNumber: `${existing.entryNumber}-REV`,
+              description: `Reversal of ${existing.entryNumber}: ${cleanReason}`,
+              currency: existing.currency,
+              status: 'posted',
+              actorId: uid,
+              approvedBy: uid,
+              postedAt,
+              reversesEntryId: existing.id,
+              idempotencyKey: storedIdempotencyKey,
+              payloadHash: reversalPayloadHash,
+              entryHash: reversingHash,
+            })
+            .returning();
+
+          const reversingEntry = reversingRows[0];
+
+          await tx.insert(journalLines).values(
+            originalLines.map(l => ({
+              journalId: reversingEntry.id,
+              userId: owner.id,
+              tenantId,
+              accountNumber: l.accountNumber,
+              currency: l.currency,
+              debitMinor: l.creditMinor,
+              creditMinor: l.debitMinor,
+            }))
+          );
+
+          const markedOriginal = await tx
+            .update(ledgerEntries)
+            .set({
+              status: 'reversed',
+              reversedByEntryId: reversingEntry.id,
+              reversalReason: cleanReason,
+            })
+            .where(
+              and(
+                eq(ledgerEntries.id, existing.id),
+                eq(ledgerEntries.tenantId, tenantId),
+                eq(ledgerEntries.status, 'posted')
+              )
+            )
+            .returning();
+
+          if (markedOriginal.length === 0) {
+            throw new LedgerConflictError('Journal entry was already reversed concurrently.');
+          }
+
+          await appendAuditRecordWithExecutor(tx, {
+            userId: owner.id,
+            trustId: tenantId,
+            actorId: uid,
+            actorName: email || uid,
+            action: 'LEDGER_ENTRY_REVERSED',
+            ipAddress,
+            metadata: {
+              originalJournalId: existing.id,
+              reversingJournalId: reversingEntry.id,
+              reversesEntryId: existing.id,
+              idempotencyKey: cleanRevKey ?? null,
+              reason: cleanReason,
+            },
+          });
+
+          return {
+            originalEntry: markedOriginal[0],
+            reversingEntry,
+            idempotentReplay: false,
+          };
+        })
+      );
     } catch (error) {
+      if (isUniqueConstraintError(error)) {
+        if (cleanRevKey) {
+          const existingRev = await database
+            .select()
+            .from(ledgerEntries)
+            .where(
+              and(
+                eq(ledgerEntries.tenantId, tenantId),
+                eq(ledgerEntries.reversesEntryId, entryId)
+              )
+            )
+            .limit(1);
+
+          if (
+            existingRev.length > 0 &&
+            existingRev[0].idempotencyKey === `rev::${entryId}::${cleanRevKey}` &&
+            existingRev[0].payloadHash === reversalPayloadHash
+          ) {
+            const origRows = await database
+              .select()
+              .from(ledgerEntries)
+              .where(and(eq(ledgerEntries.id, entryId), eq(ledgerEntries.tenantId, tenantId)))
+              .limit(1);
+            if (origRows.length > 0) {
+              return {
+                originalEntry: origRows[0],
+                reversingEntry: existingRev[0],
+                idempotentReplay: true,
+              };
+            }
+          }
+        }
+        throw new LedgerConflictError('Journal entry has already been reversed.');
+      }
+
       const errReason = error instanceof Error ? error.message : 'Failed to reverse ledger entry.';
       await recordRejectedLedgerAuditSafe({
         userId: owner.id,
@@ -866,12 +1181,7 @@ export function createLedgerRepository(database: LedgerDb = db) {
           ...e,
           lines: lines
             .filter(l => l.journalId === e.id)
-            .map(l => ({
-              id: l.id,
-              accountNumber: l.accountNumber,
-              debit: fromMinorUnits(l.debitMinor),
-              credit: fromMinorUnits(l.creditMinor),
-            })),
+            .map(serializeJournalLineForApi),
         })),
       };
     } catch (error) {
@@ -883,6 +1193,7 @@ export function createLedgerRepository(database: LedgerDb = db) {
   return {
     listLedgerAccountsInDb,
     createLedgerAccountInDb,
+    updateLedgerAccountStatusInDb,
     listTenantLedgerEntries,
     getLedgerEntryWithLinesInDb,
     submitLedgerEntryInDb,
@@ -896,6 +1207,7 @@ const defaultLedgerRepo = createLedgerRepository(db);
 
 export const listLedgerAccountsInDb = defaultLedgerRepo.listLedgerAccountsInDb;
 export const createLedgerAccountInDb = defaultLedgerRepo.createLedgerAccountInDb;
+export const updateLedgerAccountStatusInDb = defaultLedgerRepo.updateLedgerAccountStatusInDb;
 export const listTenantLedgerEntries = defaultLedgerRepo.listTenantLedgerEntries;
 export const getLedgerEntryWithLinesInDb = defaultLedgerRepo.getLedgerEntryWithLinesInDb;
 export const submitLedgerEntryInDb = defaultLedgerRepo.submitLedgerEntryInDb;

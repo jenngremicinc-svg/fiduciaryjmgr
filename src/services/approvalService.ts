@@ -52,6 +52,7 @@ export function createApprovalService(database: ApprovalDb = db) {
     entryId: number;
     reason: string;
     ipAddress: string;
+    idempotencyKey?: string;
   }) {
     await authorization.authorizeOperation({
       uid: params.uid,
@@ -69,7 +70,8 @@ export function createApprovalService(database: ApprovalDb = db) {
       params.tenantId,
       params.entryId,
       params.reason,
-      params.ipAddress
+      params.ipAddress,
+      params.idempotencyKey
     );
   }
 
