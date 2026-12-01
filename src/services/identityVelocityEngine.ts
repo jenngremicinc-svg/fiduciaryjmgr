@@ -24,22 +24,32 @@ export interface VelocityAccessLog {
 export class IdentityVelocityEngine {
   private static ephemeralRuntimePepper: string | null = null;
 
+  public static setRuntimePepper(pepper: string): void {
+    if (!pepper || pepper.trim().length < 16) {
+      throw new Error('Identity pepper secret must be at least 16 characters.');
+    }
+    this.ephemeralRuntimePepper = pepper.trim();
+  }
+
+  public static resetForTests(): void {
+    this.ephemeralRuntimePepper = null;
+    this.accessHistory = [];
+  }
+
   private static resolvePepperSecret(): string {
     const envPepper =
       typeof process !== 'undefined' && process.env
         ? process.env.IDENTITY_PEPPER_SECRET
         : undefined;
     if (envPepper && envPepper.trim().length >= 16) {
-      return envPepper;
+      return envPepper.trim();
     }
-    if (!this.ephemeralRuntimePepper) {
-      const bytes = new Uint8Array(32);
-      crypto.getRandomValues(bytes);
-      this.ephemeralRuntimePepper = Array.from(bytes)
-        .map(b => b.toString(16).padStart(2, '0'))
-        .join('');
+    if (this.ephemeralRuntimePepper && this.ephemeralRuntimePepper.length >= 16) {
+      return this.ephemeralRuntimePepper;
     }
-    return this.ephemeralRuntimePepper;
+    throw new Error(
+      'CRITICAL: IDENTITY_PEPPER_SECRET environment variable is not configured or is below 16 characters. Refusing insecure fallback.'
+    );
   }
 
   private static accessHistory: VelocityAccessLog[] = [
@@ -181,6 +191,18 @@ export class IdentityVelocityEngine {
           anomalyReasons
         }
       });
+
+      if (typeof process !== 'undefined' && process.env.SLACK_WEBHOOK_URL) {
+        try {
+          await fetch(process.env.SLACK_WEBHOOK_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(simulatedSlackAlert)
+          });
+        } catch (err) {
+          console.error('Failed to dispatch Slack alert webhook:', err);
+        }
+      }
 
       return {
         isAllowed: false,

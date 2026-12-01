@@ -161,18 +161,28 @@ export async function createServerApp(
       const rawBody = req.body.toString('utf8');
 
       try {
-        const valid = await SigningWebhookService.verifyRawWebhook(
-          rawBody,
-          signatureHeader
-        );
-        if (!valid) {
-          return res.status(401).json({ error: 'Invalid e-signature HMAC signature.' });
-        }
         const payload = JSON.parse(rawBody) as WebhookEventPayload;
         const result = await SigningWebhookService.processSigningEvent(
           payload,
-          () => {},
-          await SigningWebhookService.generateSignature(JSON.stringify(payload))
+          async (executionDate) => {
+            // Durable persistence of executed fiduciary instrument
+            await retention.upsertRetentionRegistryRecord(
+              'system-webhook-user',
+              payload.recipientEmail,
+              payload.trustId,
+              {
+                documentId: payload.envelopeId,
+                title: `Executed Trust Instrument ${payload.envelopeId}`,
+                documentType: 'TRUST_AGREEMENT',
+                retentionDomain: 'FIDUCIARY_EXECUTION',
+                policyCode: 'PERMANENT_RETENTION',
+                effectiveDate: executionDate.slice(0, 10),
+                scheduledDeletionDate: null,
+                legalHoldOverride: true,
+              }
+            );
+          },
+          signatureHeader
         );
         return res.status(200).json(result);
       } catch (error: unknown) {

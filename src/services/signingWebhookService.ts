@@ -114,7 +114,7 @@ export class SigningWebhookService {
    */
   public static async processSigningEvent(
     payload: WebhookEventPayload,
-    onExecutionCompleted: (executionDate: string) => void,
+    onExecutionCompleted: (executionDate: string) => Promise<void> | void,
     providedSignature?: string
   ): Promise<{ success: boolean; message: string }> {
     if (!providedSignature || !providedSignature.trim()) {
@@ -133,7 +133,7 @@ export class SigningWebhookService {
 
     if (payload.event === 'envelope-signed' || payload.event === 'envelope-completed') {
       const now = new Date().toISOString();
-      onExecutionCompleted(now);
+      await onExecutionCompleted(now);
 
       await FiduciaryAuditLogger.recordLog({
         trustId: payload.trustId,

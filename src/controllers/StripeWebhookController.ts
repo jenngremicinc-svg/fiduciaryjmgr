@@ -124,8 +124,24 @@ export class StripeWebhookController {
       throw new Error('Stripe webhook signature header is required.');
     }
     const secret = this.resolveSecret();
-    const expectedSignature = await this.computeHmacSignature(rawBody, secret);
-    if (!constantTimeEqualHex(expectedSignature, providedSignature.trim())) {
+
+    let signatureToVerify = providedSignature.trim();
+    let timestampHeader: string | undefined;
+
+    // Support standard Stripe signature format: t=timestamp,v1=signature,...
+    if (signatureToVerify.includes('t=') && signatureToVerify.includes('v1=')) {
+      const parts = signatureToVerify.split(',');
+      for (const part of parts) {
+        const [key, val] = part.split('=');
+        if (key?.trim() === 't') timestampHeader = val?.trim();
+        if (key?.trim() === 'v1') signatureToVerify = val?.trim() || signatureToVerify;
+      }
+    }
+
+    const payloadToSign = timestampHeader ? `${timestampHeader}.${rawBody}` : rawBody;
+    const expectedSignature = await this.computeHmacSignature(payloadToSign, secret);
+
+    if (!constantTimeEqualHex(expectedSignature, signatureToVerify)) {
       throw new Error('Stripe webhook signature verification failed.');
     }
 
@@ -134,8 +150,9 @@ export class StripeWebhookController {
       throw new Error('Malformed Stripe event payload.');
     }
 
-    if (typeof event.created === 'number') {
-      const ageSeconds = Math.abs(Math.floor(Date.now() / 1000) - event.created);
+    const eventTimestamp = timestampHeader ? Number(timestampHeader) : event.created;
+    if (typeof eventTimestamp === 'number' && !isNaN(eventTimestamp)) {
+      const ageSeconds = Math.abs(Math.floor(Date.now() / 1000) - eventTimestamp);
       if (ageSeconds > this.MAX_EVENT_AGE_SECONDS) {
         throw new Error('Stripe webhook event timestamp outside allowed replay window.');
       }
