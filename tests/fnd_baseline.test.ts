@@ -276,6 +276,19 @@ test('Security Hardening: Webhooks require configured secrets, verify HMAC-SHA25
     StripeWebhookController.processVerifiedBillingEvent(stripePayload, '0'.repeat(64))
   );
 
+  // Timestamp outside allowed window (e.g. 10 minutes old) rejected
+  const oldPayload = {
+    ...stripePayload,
+    id: 'evt_old_1',
+    created: Math.floor(Date.now() / 1000) - 600
+  };
+  const oldRaw = JSON.stringify(oldPayload);
+  const oldSig = await StripeWebhookController.computeHmacSignature(oldRaw, runtimeSecret);
+  await assert.rejects(
+    () => StripeWebhookController.processVerifiedBillingEvent(oldPayload, oldSig),
+    /Stripe webhook event timestamp outside allowed replay window/
+  );
+
   // Valid signature succeeds once
   const ok = await StripeWebhookController.processVerifiedBillingEvent(stripePayload, validSig);
   assert.equal(ok.success, true);
