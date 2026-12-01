@@ -13,6 +13,23 @@ declare global {
   var _postgresPool: Pool | undefined;
 }
 
+export function resolvePgSslConfig(
+  env: Record<string, string | undefined> = process.env
+): false | { rejectUnauthorized: boolean } {
+  const mode = (env.SQL_SSL || '').trim().toLowerCase();
+  if (mode === 'false' || mode === 'disable') {
+    return false;
+  }
+  if (mode === 'true' || mode === 'require' || mode === 'verify-full') {
+    return { rejectUnauthorized: env.SQL_SSL_REJECT_UNAUTHORIZED !== 'false' };
+  }
+  const host = (env.SQL_HOST || '').trim();
+  if (!host || host === 'localhost' || host === '127.0.0.1' || host.startsWith('/')) {
+    return false;
+  }
+  return { rejectUnauthorized: true };
+}
+
 export const createPool = () => {
   if (!global._postgresPool) {
     global._postgresPool = new Pool({
@@ -20,6 +37,7 @@ export const createPool = () => {
       user: process.env.SQL_USER,
       password: process.env.SQL_PASSWORD,
       database: process.env.SQL_DB_NAME,
+      ssl: resolvePgSslConfig(),
       max: 10,
       connectionTimeoutMillis: 15000,
     });

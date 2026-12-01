@@ -22,6 +22,7 @@ import {
   createAuthorizationService,
   type FiduciaryPermission,
 } from './authorizationService.ts';
+import { AuditPersistenceError } from '../db/tenantContext.ts';
 
 export type WorkerDb = PgDatabase<PgQueryResultHKT, typeof schema>;
 
@@ -158,7 +159,12 @@ export function createTenantJobWorker(database: WorkerDb = db) {
           },
         });
       } catch (logErr) {
-        console.error('Failed to record background job failure audit log:', logErr);
+        if (logErr instanceof AuditPersistenceError) {
+          throw logErr;
+        }
+        throw new AuditPersistenceError('Failed to record background job failure audit log.', {
+          cause: logErr,
+        });
       }
 
       throw taskError;

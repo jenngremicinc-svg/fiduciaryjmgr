@@ -13,6 +13,11 @@ import type { PgDatabase, PgQueryResultHKT } from 'drizzle-orm/pg-core';
 import { db } from './index.ts';
 import * as schema from './schema.ts';
 import { fiduciaryAuditLogs } from './schema.ts';
+import {
+  AuditPersistenceError,
+  readCurrentTenantContext,
+  withTenantContext,
+} from './tenantContext.ts';
 
 export const GENESIS_AUDIT_HASH = '0'.repeat(64);
 
@@ -76,6 +81,13 @@ export async function appendAuditRecordWithExecutor(
     throw new Error('Audit append requires a non-empty trustId/tenantId.');
   }
 
+  const boundTenant = await readCurrentTenantContext(executor);
+  if (boundTenant !== params.trustId) {
+    throw new AuditPersistenceError(
+      `Audit append refused: active tenant RLS context (${String(boundTenant)}) does not match trustId (${params.trustId}).`
+    );
+  }
+
   // Serialize concurrent appends for the same trust/tenant so sequence numbers
   // and SHA-256 hash links never race or fork across concurrent transactions.
   const lockKey = `audit:${params.trustId}`;
@@ -129,34 +141,46 @@ export async function appendAuditRecordWithExecutor(
 export function createAuditRepository(database: AuditDb = db) {
   async function appendTenantAuditLog(params: AppendAuditParams) {
     try {
-      return await database.transaction(async tx =>
-        appendAuditRecordWithExecutor(tx, params)
+      return await withTenantContext(
+        database,
+        params.trustId,
+        { allowArbitraryTrustId: true },
+        async tx => appendAuditRecordWithExecutor(tx, params)
       );
     } catch (error) {
+      if (error instanceof AuditPersistenceError) {
+        throw error;
+      }
       console.error('Database audit log insert failed:', error);
-      throw new Error('Failed to append audit record.', { cause: error });
+      throw new AuditPersistenceError('Failed to append audit record.', { cause: error });
     }
   }
 
   async function listTenantAuditLogs(tenantId: string) {
     try {
-      return await database
-        .select({
-          id: fiduciaryAuditLogs.id,
-          trustId: fiduciaryAuditLogs.trustId,
-          sequenceNumber: fiduciaryAuditLogs.sequenceNumber,
-          actorId: fiduciaryAuditLogs.actorId,
-          actorName: fiduciaryAuditLogs.actorName,
-          action: fiduciaryAuditLogs.action,
-          ipAddress: fiduciaryAuditLogs.ipAddress,
-          metadataJson: fiduciaryAuditLogs.metadataJson,
-          previousHash: fiduciaryAuditLogs.previousHash,
-          currentHash: fiduciaryAuditLogs.currentHash,
-          createdAt: fiduciaryAuditLogs.createdAt,
-        })
-        .from(fiduciaryAuditLogs)
-        .where(eq(fiduciaryAuditLogs.trustId, tenantId))
-        .orderBy(asc(fiduciaryAuditLogs.sequenceNumber));
+      return await withTenantContext(
+        database,
+        tenantId,
+        { readOnly: true, allowArbitraryTrustId: true },
+        async tx =>
+          tx
+            .select({
+              id: fiduciaryAuditLogs.id,
+              trustId: fiduciaryAuditLogs.trustId,
+              sequenceNumber: fiduciaryAuditLogs.sequenceNumber,
+              actorId: fiduciaryAuditLogs.actorId,
+              actorName: fiduciaryAuditLogs.actorName,
+              action: fiduciaryAuditLogs.action,
+              ipAddress: fiduciaryAuditLogs.ipAddress,
+              metadataJson: fiduciaryAuditLogs.metadataJson,
+              previousHash: fiduciaryAuditLogs.previousHash,
+              currentHash: fiduciaryAuditLogs.currentHash,
+              createdAt: fiduciaryAuditLogs.createdAt,
+            })
+            .from(fiduciaryAuditLogs)
+            .where(eq(fiduciaryAuditLogs.trustId, tenantId))
+            .orderBy(asc(fiduciaryAuditLogs.sequenceNumber))
+      );
     } catch (error) {
       console.error('Database audit log query failed:', error);
       throw new Error('Failed to retrieve audit logs.', { cause: error });

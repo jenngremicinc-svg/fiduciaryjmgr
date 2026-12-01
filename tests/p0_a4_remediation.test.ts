@@ -14,10 +14,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { PGlite } from '@electric-sql/pglite';
-import { drizzle } from 'drizzle-orm/pglite';
+import type { PGlite } from '@electric-sql/pglite';
 import type { DecodedIdToken } from 'firebase-admin/auth';
-import * as schema from '../src/db/schema.ts';
 import {
   fromMinorUnitsExact,
   parseAuthoritativeMonetaryInput,
@@ -36,202 +34,7 @@ import {
   parseFxRateExact,
 } from '../src/services/fxWorkflowService.ts';
 import { createServerApp } from '../server.ts';
-
-async function createP0A4TestPg() {
-  const client = new PGlite();
-
-  await client.exec(`
-    CREATE TABLE users (
-      id SERIAL PRIMARY KEY,
-      uid TEXT NOT NULL UNIQUE,
-      email TEXT NOT NULL,
-      role TEXT NOT NULL DEFAULT 'AUDITOR_READONLY',
-      status TEXT NOT NULL DEFAULT 'ACTIVE',
-      created_at TIMESTAMP DEFAULT NOW()
-    );
-
-    CREATE TABLE tenant_memberships (
-      id SERIAL PRIMARY KEY,
-      user_id INTEGER NOT NULL REFERENCES users(id),
-      tenant_id TEXT NOT NULL,
-      role TEXT NOT NULL DEFAULT 'AUDITOR_READONLY',
-      status TEXT NOT NULL DEFAULT 'ACTIVE',
-      granted_by TEXT NOT NULL,
-      created_at TIMESTAMP DEFAULT NOW(),
-      updated_at TIMESTAMP DEFAULT NOW()
-    );
-    CREATE UNIQUE INDEX uk_tenant_membership ON tenant_memberships(tenant_id, user_id);
-
-    CREATE TABLE role_audit_events (
-      id SERIAL PRIMARY KEY,
-      target_user_id INTEGER NOT NULL REFERENCES users(id),
-      target_tenant_id TEXT NOT NULL,
-      actor_user_id INTEGER NOT NULL REFERENCES users(id),
-      previous_role TEXT,
-      new_role TEXT NOT NULL,
-      reason TEXT NOT NULL,
-      created_at TIMESTAMP DEFAULT NOW()
-    );
-
-    CREATE TABLE ledger_accounts (
-      id SERIAL PRIMARY KEY,
-      user_id INTEGER NOT NULL REFERENCES users(id),
-      tenant_id TEXT NOT NULL,
-      account_number TEXT NOT NULL,
-      name TEXT NOT NULL,
-      type TEXT NOT NULL,
-      currency TEXT NOT NULL DEFAULT 'USD',
-      is_control_account BOOLEAN NOT NULL DEFAULT FALSE,
-      status TEXT NOT NULL DEFAULT 'active',
-      created_at TIMESTAMP DEFAULT NOW(),
-      CONSTRAINT uk_ledger_tenant_account UNIQUE (tenant_id, account_number),
-      CONSTRAINT uk_ledger_tenant_account_id UNIQUE (tenant_id, id),
-      CONSTRAINT uk_ledger_tenant_account_currency UNIQUE (tenant_id, account_number, currency)
-    );
-
-    CREATE TABLE retention_registry (
-      id SERIAL PRIMARY KEY,
-      user_id INTEGER NOT NULL REFERENCES users(id),
-      tenant_id TEXT NOT NULL,
-      document_id TEXT NOT NULL,
-      title TEXT NOT NULL,
-      document_type TEXT NOT NULL,
-      retention_domain TEXT NOT NULL,
-      policy_code TEXT NOT NULL,
-      effective_date TEXT NOT NULL,
-      scheduled_deletion_date TEXT,
-      legal_hold_override BOOLEAN NOT NULL DEFAULT FALSE,
-      created_at TIMESTAMP DEFAULT NOW(),
-      updated_at TIMESTAMP DEFAULT NOW(),
-      CONSTRAINT uk_tenant_registry_doc UNIQUE (tenant_id, document_id)
-    );
-
-    CREATE TABLE ledger_entries (
-      id SERIAL PRIMARY KEY,
-      user_id INTEGER NOT NULL REFERENCES users(id),
-      tenant_id TEXT NOT NULL,
-      entry_number TEXT NOT NULL,
-      description TEXT NOT NULL,
-      currency TEXT NOT NULL DEFAULT 'USD',
-      status TEXT NOT NULL DEFAULT 'pending_approval',
-      actor_id TEXT NOT NULL,
-      approved_by TEXT,
-      posted_at TIMESTAMP,
-      reversed_by_entry_id INTEGER,
-      reverses_entry_id INTEGER,
-      reversal_reason TEXT,
-      idempotency_key TEXT NOT NULL,
-      payload_hash TEXT NOT NULL,
-      entry_hash TEXT NOT NULL,
-      created_at TIMESTAMP DEFAULT NOW(),
-      CONSTRAINT uk_ledger_tenant_idempotency UNIQUE (tenant_id, idempotency_key),
-      CONSTRAINT uk_ledger_tenant_entry_id UNIQUE (tenant_id, id),
-      CONSTRAINT uk_ledger_tenant_entry_currency UNIQUE (tenant_id, id, currency),
-      CONSTRAINT uk_ledger_tenant_reverses_entry UNIQUE (tenant_id, reverses_entry_id),
-      CONSTRAINT fk_ledger_entries_tenant_reverses FOREIGN KEY (tenant_id, reverses_entry_id)
-        REFERENCES ledger_entries(tenant_id, id) ON DELETE RESTRICT
-    );
-
-    CREATE TABLE journal_lines (
-      id SERIAL PRIMARY KEY,
-      journal_id INTEGER NOT NULL,
-      user_id INTEGER NOT NULL REFERENCES users(id),
-      tenant_id TEXT NOT NULL,
-      account_number TEXT NOT NULL,
-      currency TEXT NOT NULL DEFAULT 'USD',
-      debit_minor BIGINT NOT NULL DEFAULT 0,
-      credit_minor BIGINT NOT NULL DEFAULT 0,
-      CONSTRAINT fk_journal_lines_tenant_entry FOREIGN KEY (tenant_id, journal_id)
-        REFERENCES ledger_entries(tenant_id, id) ON DELETE RESTRICT,
-      CONSTRAINT fk_journal_lines_tenant_account FOREIGN KEY (tenant_id, account_number)
-        REFERENCES ledger_accounts(tenant_id, account_number) ON DELETE RESTRICT,
-      CONSTRAINT fk_journal_lines_tenant_entry_currency FOREIGN KEY (tenant_id, journal_id, currency)
-        REFERENCES ledger_entries(tenant_id, id, currency) ON DELETE RESTRICT,
-      CONSTRAINT fk_journal_lines_tenant_account_currency FOREIGN KEY (tenant_id, account_number, currency)
-        REFERENCES ledger_accounts(tenant_id, account_number, currency) ON DELETE RESTRICT
-    );
-
-    CREATE TABLE fiduciary_audit_logs (
-      id SERIAL PRIMARY KEY,
-      user_id INTEGER NOT NULL REFERENCES users(id),
-      trust_id TEXT NOT NULL,
-      sequence_number INTEGER NOT NULL,
-      actor_id TEXT NOT NULL,
-      actor_name TEXT NOT NULL,
-      action TEXT NOT NULL,
-      ip_address TEXT NOT NULL,
-      metadata_json TEXT NOT NULL,
-      previous_hash TEXT NOT NULL,
-      current_hash TEXT NOT NULL,
-      created_at TIMESTAMP DEFAULT NOW(),
-      CONSTRAINT uk_audit_trust_seq UNIQUE (trust_id, sequence_number)
-    );
-
-    CREATE OR REPLACE FUNCTION prevent_fiduciary_audit_mutation()
-    RETURNS TRIGGER AS $$
-    BEGIN
-      RAISE EXCEPTION 'fiduciary_audit_logs is append-only; % operations are prohibited.', TG_OP;
-    END;
-    $$ LANGUAGE plpgsql;
-
-    CREATE TRIGGER trg_fiduciary_audit_logs_immutable
-      BEFORE UPDATE OR DELETE ON fiduciary_audit_logs
-      FOR EACH ROW
-      EXECUTE FUNCTION prevent_fiduciary_audit_mutation();
-
-    CREATE OR REPLACE FUNCTION prevent_journal_line_mutation()
-    RETURNS TRIGGER AS $$
-    BEGIN
-      RAISE EXCEPTION 'journal_lines are immutable; % operations are prohibited.', TG_OP;
-    END;
-    $$ LANGUAGE plpgsql;
-
-    CREATE TRIGGER trg_journal_lines_immutable
-      BEFORE UPDATE OR DELETE ON journal_lines
-      FOR EACH ROW
-      EXECUTE FUNCTION prevent_journal_line_mutation();
-
-    CREATE OR REPLACE FUNCTION enforce_ledger_entry_immutability()
-    RETURNS TRIGGER AS $$
-    BEGIN
-      IF TG_OP = 'DELETE' THEN
-        RAISE EXCEPTION 'ledger_entries cannot be deleted.';
-      END IF;
-      IF OLD.status = 'reversed' THEN
-        RAISE EXCEPTION 'Reversed ledger entries are strictly immutable.';
-      END IF;
-      IF OLD.status = 'posted' THEN
-        IF NOT (
-          NEW.status = 'reversed'
-          AND OLD.reversed_by_entry_id IS NULL
-          AND NEW.reversed_by_entry_id IS NOT NULL
-          AND NEW.tenant_id = OLD.tenant_id
-          AND NEW.entry_number = OLD.entry_number
-          AND NEW.description = OLD.description
-          AND NEW.currency = OLD.currency
-          AND NEW.actor_id = OLD.actor_id
-          AND NEW.approved_by IS NOT DISTINCT FROM OLD.approved_by
-          AND NEW.posted_at IS NOT DISTINCT FROM OLD.posted_at
-          AND NEW.idempotency_key = OLD.idempotency_key
-          AND NEW.payload_hash = OLD.payload_hash
-          AND NEW.entry_hash = OLD.entry_hash
-        ) THEN
-          RAISE EXCEPTION 'Posted ledger entries cannot be mutated except for single-step reversal linkage.';
-        END IF;
-      END IF;
-      RETURN NEW;
-    END;
-    $$ LANGUAGE plpgsql;
-
-    CREATE TRIGGER trg_ledger_entries_immutable
-      BEFORE UPDATE OR DELETE ON ledger_entries
-      FOR EACH ROW
-      EXECUTE FUNCTION enforce_ledger_entry_immutability();
-  `);
-
-  const pgDb = drizzle(client, { schema }) as unknown as LedgerDb;
-  return { client, pgDb };
-}
+import { createConstrainedTestPg } from './helpers/pgTestHarness.ts';
 
 function makeToken(uid: string, email: string): DecodedIdToken {
   return {
@@ -249,9 +52,18 @@ function makeToken(uid: string, email: string): DecodedIdToken {
 }
 
 async function withP0A4Server(
-  run: (ctx: { baseUrl: string; client: PGlite; pgDb: LedgerDb }) => Promise<void>
+  run: (ctx: {
+    baseUrl: string;
+    client: PGlite;
+    pgDb: LedgerDb;
+    withAdminSql: <T>(fn: (client: PGlite) => Promise<T>) => Promise<T>;
+    runScopedSql: <T = Record<string, unknown>>(
+      tenantId: string,
+      sqlText: string
+    ) => Promise<{ rows: T[] }>;
+  }) => Promise<void>
 ) {
-  const { client, pgDb } = await createP0A4TestPg();
+  const { client, pgDb, withAdminSql, runScopedSql } = await createConstrainedTestPg();
 
   const tokenMap = new Map<string, DecodedIdToken>([
     ['token-admin', makeToken('uid-admin', 'admin@trust.test')],
@@ -318,7 +130,7 @@ async function withP0A4Server(
       ipAddress: '127.0.0.1',
     });
 
-    await run({ baseUrl, client, pgDb });
+    await run({ baseUrl, client, pgDb, withAdminSql, runScopedSql });
   } finally {
     await new Promise<void>((resolve, reject) => {
       server.close(err => (err ? reject(err) : resolve()));
@@ -518,14 +330,19 @@ test('R2: Deterministic FOR UPDATE account locking, freeze/unfreeze transition &
     assert.equal(retrySubmit.idempotentReplay, false);
 
     // Exhausting bounded retries (>3 consecutive 40P01) must fail cleanly with LedgerConflictError
+    let deadlockAttempts = 0;
     const alwaysDeadlockDb = {
       ...pgDb,
       select: (...args: unknown[]) => (pgDb as any).select(...args),
       insert: (...args: unknown[]) => (pgDb as any).insert(...args),
       update: (...args: unknown[]) => (pgDb as any).update(...args),
       execute: (...args: unknown[]) => (pgDb as any).execute(...args),
-      transaction: async () => {
-        throw Object.assign(new Error('persistent deadlock'), { code: '40P01' });
+      transaction: async (cb: (tx: any) => Promise<unknown>) => {
+        deadlockAttempts += 1;
+        if (deadlockAttempts <= 3) {
+          throw Object.assign(new Error('persistent deadlock'), { code: '40P01' });
+        }
+        return pgDb.transaction(cb as any);
       },
     } as unknown as LedgerDb;
     const deadlockRepo = createLedgerRepository(alwaysDeadlockDb);
@@ -639,7 +456,7 @@ test('R3: Currency allowlist, DB composite currency FKs & controlled FX workflow
   assert.throws(() => parseFxRateExact('0'), /strictly positive/);
   assert.throws(() => parseFxRateExact('1.1234567'), /exceeds permitted scale/);
 
-  await withP0A4Server(async ({ baseUrl, client, pgDb }) => {
+  await withP0A4Server(async ({ baseUrl, client, pgDb, runScopedSql }) => {
     const ledgerRepo = createLedgerRepository(pgDb);
 
     // Seed USD & EUR accounts
@@ -731,18 +548,20 @@ test('R3: Currency allowlist, DB composite currency FKs & controlled FX workflow
     });
     assert.equal(mismatchLineRes.status, 400);
 
-    // 4. DB composite FK rejects mismatched currency in raw SQL
+    // 4. DB composite FK rejects mismatched currency in raw SQL (executed inside tenant RLS scope)
     const ownerRow = await client.query<{ id: number }>(
       `SELECT id FROM users WHERE uid = 'uid-op' LIMIT 1;`
     );
-    const entryRow = await client.query<{ id: number }>(
+    const entryRow = await runScopedSql<{ id: number }>(
+      'tenant-a4',
       `INSERT INTO ledger_entries (user_id, tenant_id, entry_number, description, currency, actor_id, idempotency_key, payload_hash, entry_hash)
        VALUES (${ownerRow.rows[0].id}, 'tenant-a4', 'JE-RAW-CURR', 'Raw test', 'USD', 'uid-op', 'idem-raw-curr', 'h1', 'h2')
        RETURNING id;`
     );
     await assert.rejects(
       () =>
-        client.query(
+        runScopedSql(
+          'tenant-a4',
           `INSERT INTO journal_lines (journal_id, user_id, tenant_id, account_number, currency, debit_minor, credit_minor)
            VALUES (${entryRow.rows[0].id}, ${ownerRow.rows[0].id}, 'tenant-a4', '2010', 'EUR', 10000, 0);`
         ),
@@ -812,7 +631,7 @@ test('R3: Currency allowlist, DB composite currency FKs & controlled FX workflow
 });
 
 test('R4: Reversal linkage (reverses_entry_id), idempotent replay/conflict & posted immutability triggers', async () => {
-  await withP0A4Server(async ({ baseUrl, client, pgDb }) => {
+  await withP0A4Server(async ({ baseUrl, client, pgDb, runScopedSql }) => {
     const ledgerRepo = createLedgerRepository(pgDb);
     await ledgerRepo.createLedgerAccountInDb(
       'uid-op',
@@ -855,23 +674,37 @@ test('R4: Reversal linkage (reverses_entry_id), idempotent replay/conflict & pos
     });
     assert.equal(apprRes.status, 200);
 
-    // Posted entry core fields and journal lines are immutable at DB trigger level
+    // Posted entry core fields and journal lines are immutable at DB trigger level (evaluated inside tenant RLS scope)
     await assert.rejects(
       () =>
-        client.query(
+        runScopedSql(
+          'tenant-a4',
           `UPDATE ledger_entries SET description = 'Tampered posted entry' WHERE id = ${sub.entry.id};`
         ),
       /immutable|mutated/
     );
     await assert.rejects(
       () =>
-        client.query(
+        runScopedSql(
+          'tenant-a4',
+          `UPDATE ledger_entries SET status = 'reversed', reversed_by_entry_id = 999999, reversal_reason = 'Bogus pointer' WHERE id = ${sub.entry.id};`
+        ),
+      /immutable|mutated|reversal/
+    );
+    await assert.rejects(
+      () =>
+        runScopedSql(
+          'tenant-a4',
           `UPDATE journal_lines SET debit_minor = 1 WHERE journal_id = ${sub.entry.id};`
         ),
       /immutable/
     );
     await assert.rejects(
-      () => client.query(`DELETE FROM ledger_entries WHERE id = ${sub.entry.id};`),
+      () =>
+        runScopedSql(
+          'tenant-a4',
+          `DELETE FROM ledger_entries WHERE id = ${sub.entry.id};`
+        ),
       /cannot be deleted/
     );
 
@@ -947,7 +780,8 @@ test('R4: Reversal linkage (reverses_entry_id), idempotent replay/conflict & pos
     );
     await assert.rejects(
       () =>
-        client.query(
+        runScopedSql(
+          'tenant-a4',
           `INSERT INTO ledger_entries (user_id, tenant_id, entry_number, description, currency, status, actor_id, reverses_entry_id, idempotency_key, payload_hash, entry_hash)
            VALUES (${ownerRow.rows[0].id}, 'tenant-a4', 'JE-DUP-REV', 'Dup rev', 'USD', 'posted', 'uid-appr', ${sub.entry.id}, 'idem-dup-rev', 'h1', 'h2');`
         ),
@@ -960,7 +794,7 @@ test('R4: Reversal linkage (reverses_entry_id), idempotent replay/conflict & pos
 });
 
 test('R5: Failure injection before entry persistence, after entry persistence, and before audit/commit rolls back atomically', async () => {
-  await withP0A4Server(async ({ baseUrl, client, pgDb }) => {
+  await withP0A4Server(async ({ baseUrl, pgDb, withAdminSql, runScopedSql }) => {
     const ledgerRepo = createLedgerRepository(pgDb);
     const auditRepo = createAuditRepository(pgDb);
 
@@ -980,18 +814,20 @@ test('R5: Failure injection before entry persistence, after entry persistence, a
     );
 
     // Stage 1: Failure BEFORE entry persistence (trigger BEFORE INSERT ON ledger_entries)
-    await client.exec(`
-      CREATE OR REPLACE FUNCTION fail_before_entry_insert()
-      RETURNS TRIGGER AS $$
-      BEGIN
-        RAISE EXCEPTION 'Simulated failure before ledger_entries insert';
-      END;
-      $$ LANGUAGE plpgsql;
-      CREATE TRIGGER trg_fail_before_entry
-        BEFORE INSERT ON ledger_entries
-        FOR EACH ROW
-        EXECUTE FUNCTION fail_before_entry_insert();
-    `);
+    await withAdminSql(async adminClient => {
+      await adminClient.exec(`
+        CREATE OR REPLACE FUNCTION fail_before_entry_insert()
+        RETURNS TRIGGER AS $$
+        BEGIN
+          RAISE EXCEPTION 'Simulated failure before ledger_entries insert';
+        END;
+        $$ LANGUAGE plpgsql;
+        CREATE TRIGGER trg_fail_before_entry
+          BEFORE INSERT ON ledger_entries
+          FOR EACH ROW
+          EXECUTE FUNCTION fail_before_entry_insert();
+      `);
+    });
 
     const failBeforeRes = await fetch(`${baseUrl}/api/ledger/entries`, {
       method: 'POST',
@@ -1012,21 +848,25 @@ test('R5: Failure injection before entry persistence, after entry persistence, a
       }),
     });
     assert.equal(failBeforeRes.status, 500);
-    await client.exec(`DROP TRIGGER trg_fail_before_entry ON ledger_entries;`);
+    await withAdminSql(async adminClient => {
+      await adminClient.exec(`DROP TRIGGER trg_fail_before_entry ON ledger_entries;`);
+    });
 
     // Stage 2: Failure AFTER entry persistence (trigger BEFORE INSERT ON journal_lines)
-    await client.exec(`
-      CREATE OR REPLACE FUNCTION fail_after_entry_insert()
-      RETURNS TRIGGER AS $$
-      BEGIN
-        RAISE EXCEPTION 'Simulated failure after ledger_entries insert';
-      END;
-      $$ LANGUAGE plpgsql;
-      CREATE TRIGGER trg_fail_after_entry
-        BEFORE INSERT ON journal_lines
-        FOR EACH ROW
-        EXECUTE FUNCTION fail_after_entry_insert();
-    `);
+    await withAdminSql(async adminClient => {
+      await adminClient.exec(`
+        CREATE OR REPLACE FUNCTION fail_after_entry_insert()
+        RETURNS TRIGGER AS $$
+        BEGIN
+          RAISE EXCEPTION 'Simulated failure after ledger_entries insert';
+        END;
+        $$ LANGUAGE plpgsql;
+        CREATE TRIGGER trg_fail_after_entry
+          BEFORE INSERT ON journal_lines
+          FOR EACH ROW
+          EXECUTE FUNCTION fail_after_entry_insert();
+      `);
+    });
 
     const failAfterRes = await fetch(`${baseUrl}/api/ledger/entries`, {
       method: 'POST',
@@ -1047,24 +887,28 @@ test('R5: Failure injection before entry persistence, after entry persistence, a
       }),
     });
     assert.equal(failAfterRes.status, 500);
-    await client.exec(`DROP TRIGGER trg_fail_after_entry ON journal_lines;`);
+    await withAdminSql(async adminClient => {
+      await adminClient.exec(`DROP TRIGGER trg_fail_after_entry ON journal_lines;`);
+    });
 
     // Stage 3: Failure BEFORE audit commit inside ledger transaction (LEDGER_ENTRY_SUBMITTED fails)
-    await client.exec(`
-      CREATE OR REPLACE FUNCTION fail_ledger_submitted_audit()
-      RETURNS TRIGGER AS $$
-      BEGIN
-        IF NEW.action = 'LEDGER_ENTRY_SUBMITTED' THEN
-          RAISE EXCEPTION 'Simulated failure before audit/commit';
-        END IF;
-        RETURN NEW;
-      END;
-      $$ LANGUAGE plpgsql;
-      CREATE TRIGGER trg_fail_submitted_audit
-        BEFORE INSERT ON fiduciary_audit_logs
-        FOR EACH ROW
-        EXECUTE FUNCTION fail_ledger_submitted_audit();
-    `);
+    await withAdminSql(async adminClient => {
+      await adminClient.exec(`
+        CREATE OR REPLACE FUNCTION fail_ledger_submitted_audit()
+        RETURNS TRIGGER AS $$
+        BEGIN
+          IF NEW.action = 'LEDGER_ENTRY_SUBMITTED' THEN
+            RAISE EXCEPTION 'Simulated failure before audit/commit';
+          END IF;
+          RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql;
+        CREATE TRIGGER trg_fail_submitted_audit
+          BEFORE INSERT ON fiduciary_audit_logs
+          FOR EACH ROW
+          EXECUTE FUNCTION fail_ledger_submitted_audit();
+      `);
+    });
 
     const failAuditRes = await fetch(`${baseUrl}/api/ledger/entries`, {
       method: 'POST',
@@ -1085,13 +929,17 @@ test('R5: Failure injection before entry persistence, after entry persistence, a
       }),
     });
     assert.equal(failAuditRes.status, 500);
-    await client.exec(`DROP TRIGGER trg_fail_submitted_audit ON fiduciary_audit_logs;`);
+    await withAdminSql(async adminClient => {
+      await adminClient.exec(`DROP TRIGGER trg_fail_submitted_audit ON fiduciary_audit_logs;`);
+    });
 
-    // Verify ZERO ledger_entries or journal_lines persisted from any injected failure
-    const entriesCnt = await client.query<{ cnt: string }>(
+    // Verify ZERO ledger_entries or journal_lines persisted from any injected failure (scoped to tenant-a4)
+    const entriesCnt = await runScopedSql<{ cnt: string }>(
+      'tenant-a4',
       `SELECT COUNT(*)::text AS cnt FROM ledger_entries WHERE tenant_id = 'tenant-a4';`
     );
-    const linesCnt = await client.query<{ cnt: string }>(
+    const linesCnt = await runScopedSql<{ cnt: string }>(
+      'tenant-a4',
       `SELECT COUNT(*)::text AS cnt FROM journal_lines WHERE tenant_id = 'tenant-a4';`
     );
     assert.equal(Number(entriesCnt.rows[0].cnt), 0);

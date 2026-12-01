@@ -11,6 +11,7 @@ import type { PgDatabase, PgQueryResultHKT } from 'drizzle-orm/pg-core';
 import { db } from './index.ts';
 import * as schema from './schema.ts';
 import { retentionRegistry } from './schema.ts';
+import { withTenantContext } from './tenantContext.ts';
 import { createUserRepository } from './users.ts';
 
 export type RetentionDb = PgDatabase<PgQueryResultHKT, typeof schema>;
@@ -31,24 +32,26 @@ export function createRetentionRepository(database: RetentionDb = db) {
 
   async function getTenantRetentionRegistry(tenantId: string) {
     try {
-      return await database
-        .select({
-          id: retentionRegistry.id,
-          tenantId: retentionRegistry.tenantId,
-          documentId: retentionRegistry.documentId,
-          title: retentionRegistry.title,
-          documentType: retentionRegistry.documentType,
-          retentionDomain: retentionRegistry.retentionDomain,
-          policyCode: retentionRegistry.policyCode,
-          effectiveDate: retentionRegistry.effectiveDate,
-          scheduledDeletionDate: retentionRegistry.scheduledDeletionDate,
-          legalHoldOverride: retentionRegistry.legalHoldOverride,
-          createdAt: retentionRegistry.createdAt,
-          updatedAt: retentionRegistry.updatedAt,
-        })
-        .from(retentionRegistry)
-        .where(eq(retentionRegistry.tenantId, tenantId))
-        .orderBy(desc(retentionRegistry.updatedAt));
+      return await withTenantContext(database, tenantId, { readOnly: true }, async tx =>
+        tx
+          .select({
+            id: retentionRegistry.id,
+            tenantId: retentionRegistry.tenantId,
+            documentId: retentionRegistry.documentId,
+            title: retentionRegistry.title,
+            documentType: retentionRegistry.documentType,
+            retentionDomain: retentionRegistry.retentionDomain,
+            policyCode: retentionRegistry.policyCode,
+            effectiveDate: retentionRegistry.effectiveDate,
+            scheduledDeletionDate: retentionRegistry.scheduledDeletionDate,
+            legalHoldOverride: retentionRegistry.legalHoldOverride,
+            createdAt: retentionRegistry.createdAt,
+            updatedAt: retentionRegistry.updatedAt,
+          })
+          .from(retentionRegistry)
+          .where(eq(retentionRegistry.tenantId, tenantId))
+          .orderBy(desc(retentionRegistry.updatedAt))
+      );
     } catch (error) {
       console.error('Database retention registry query failed:', error);
       throw new Error('Failed to retrieve document retention registry.', {

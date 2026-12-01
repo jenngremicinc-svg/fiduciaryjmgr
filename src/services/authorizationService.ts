@@ -18,9 +18,17 @@ import {
 } from '../db/users.ts';
 import {
   assertActiveTenantMembershipWithExecutor,
+  assertValidTenantId,
   TenantAuthorizationError,
 } from '../db/tenantMembershipRepository.ts';
-import { createAuditRepository } from '../db/auditRepository.ts';
+import {
+  appendAuditRecordWithExecutor,
+  createAuditRepository,
+} from '../db/auditRepository.ts';
+import {
+  AuditPersistenceError,
+  withTenantContext,
+} from '../db/tenantContext.ts';
 
 export type AuthzDb = PgDatabase<PgQueryResultHKT, typeof schema>;
 
@@ -109,65 +117,58 @@ export interface AuthorizeOperationInput {
 export function createAuthorizationService(database: AuthzDb = db) {
   const auditRepo = createAuditRepository(database);
 
-  async function recordAuthzAuditSafe(params: {
-    userId: number;
-    uid: string;
-    email: string;
-    tenantId: string;
-    action: 'AUTHORIZATION_GRANTED' | 'TENANT_ACCESS_DENIED';
-    ipAddress: string;
-    metadata: Record<string, unknown>;
-  }) {
-    try {
-      await auditRepo.appendTenantAuditLog({
-        userId: params.userId,
-        trustId: params.tenantId,
-        actorId: params.uid,
-        actorName: params.email || params.uid,
-        action: params.action,
-        ipAddress: params.ipAddress,
-        metadata: params.metadata,
-      });
-    } catch (auditErr) {
-      console.error('Failed to persist authorization decision audit:', auditErr);
-    }
-  }
-
   async function authorizeOperation(input: AuthorizeOperationInput) {
     if (!input.uid || input.uid.trim().length === 0) {
       throw new TenantAuthorizationError('Missing authenticated identity subject.');
     }
 
+    const safeTenantId = assertValidTenantId(input.tenantId);
     const actorUser = await upsertUserWithExecutor(database, input.uid, input.email);
 
     try {
-      const membershipCtx = await assertActiveTenantMembershipWithExecutor(database, {
-        tenantId: input.tenantId,
-        userId: actorUser.id,
-        userStatus: actorUser.status,
-      });
+      const membershipCtx = await withTenantContext(
+        database,
+        safeTenantId,
+        { readOnly: !input.auditDecision },
+        async tx => {
+          const ctx = await assertActiveTenantMembershipWithExecutor(tx, {
+            tenantId: safeTenantId,
+            userId: actorUser.id,
+            userStatus: actorUser.status,
+          });
 
-      if (!roleHasPermission(membershipCtx.role, input.permission)) {
-        throw new TenantAuthorizationError(
-          `Forbidden: Role "${membershipCtx.role}" lacks permission "${input.permission}" for tenant "${membershipCtx.tenantId}".`
-        );
-      }
+          if (!roleHasPermission(ctx.role, input.permission)) {
+            throw new TenantAuthorizationError(
+              `Forbidden: Role "${ctx.role}" lacks permission "${input.permission}" for tenant "${ctx.tenantId}".`
+            );
+          }
 
-      if (input.auditDecision) {
-        await recordAuthzAuditSafe({
-          userId: actorUser.id,
-          uid: input.uid,
-          email: input.email,
-          tenantId: membershipCtx.tenantId,
-          action: 'AUTHORIZATION_GRANTED',
-          ipAddress: input.ipAddress,
-          metadata: {
-            permission: input.permission,
-            role: membershipCtx.role,
-            resource: input.resource || null,
-          },
-        });
-      }
+          if (input.auditDecision) {
+            try {
+              await appendAuditRecordWithExecutor(tx, {
+                userId: actorUser.id,
+                trustId: ctx.tenantId,
+                actorId: input.uid,
+                actorName: input.email || input.uid,
+                action: 'AUTHORIZATION_GRANTED',
+                ipAddress: input.ipAddress,
+                metadata: {
+                  permission: input.permission,
+                  role: ctx.role,
+                  resource: input.resource || null,
+                },
+              });
+            } catch (auditErr) {
+              throw new AuditPersistenceError(
+                'Authorization denied fail-closed: failed to persist authorization grant audit record.',
+                { cause: auditErr }
+              );
+            }
+          }
+
+          return ctx;
+        }
+      );
 
       return {
         user: actorUser,
@@ -177,11 +178,11 @@ export function createAuthorizationService(database: AuthzDb = db) {
       };
     } catch (error) {
       if (error instanceof TenantAuthorizationError) {
-        await recordAuthzAuditSafe({
+        await auditRepo.appendTenantAuditLog({
           userId: actorUser.id,
-          uid: input.uid,
-          email: input.email,
-          tenantId: input.tenantId,
+          trustId: safeTenantId,
+          actorId: input.uid,
+          actorName: input.email || input.uid,
           action: 'TENANT_ACCESS_DENIED',
           ipAddress: input.ipAddress,
           metadata: {

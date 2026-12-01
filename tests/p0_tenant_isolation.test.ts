@@ -21,185 +21,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { PGlite } from '@electric-sql/pglite';
-import { drizzle } from 'drizzle-orm/pglite';
+import type { PGlite } from '@electric-sql/pglite';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import * as schema from '../src/db/schema.ts';
 import { createUserRepository } from '../src/db/users.ts';
 import { createRolesRepository } from '../src/db/rolesRepository.ts';
 import { createAuditRepository } from '../src/db/auditRepository.ts';
-import { createRetentionRepository } from '../src/db/retentionRepository.ts';
 import {
   createLedgerRepository,
-  LedgerNotFoundError,
   type LedgerDb,
 } from '../src/db/ledgerRepository.ts';
 import { TenantScopedCache } from '../src/services/tenantScopedCache.ts';
 import { createTenantJobWorker } from '../src/services/tenantJobWorker.ts';
 import { createServerApp } from '../server.ts';
-
-async function createTenantIsolatedTestPg() {
-  const client = new PGlite();
-
-  await client.exec(`
-    CREATE TABLE users (
-      id SERIAL PRIMARY KEY,
-      uid TEXT NOT NULL UNIQUE,
-      email TEXT NOT NULL,
-      role TEXT NOT NULL DEFAULT 'AUDITOR_READONLY',
-      status TEXT NOT NULL DEFAULT 'ACTIVE',
-      created_at TIMESTAMP DEFAULT NOW()
-    );
-
-    CREATE TABLE tenant_memberships (
-      id SERIAL PRIMARY KEY,
-      user_id INTEGER NOT NULL REFERENCES users(id),
-      tenant_id TEXT NOT NULL,
-      role TEXT NOT NULL DEFAULT 'AUDITOR_READONLY',
-      status TEXT NOT NULL DEFAULT 'ACTIVE',
-      granted_by TEXT NOT NULL,
-      created_at TIMESTAMP DEFAULT NOW(),
-      updated_at TIMESTAMP DEFAULT NOW()
-    );
-    CREATE UNIQUE INDEX uk_tenant_membership ON tenant_memberships(tenant_id, user_id);
-
-    CREATE TABLE role_audit_events (
-      id SERIAL PRIMARY KEY,
-      target_user_id INTEGER NOT NULL REFERENCES users(id),
-      target_tenant_id TEXT NOT NULL,
-      actor_user_id INTEGER NOT NULL REFERENCES users(id),
-      previous_role TEXT,
-      new_role TEXT NOT NULL,
-      reason TEXT NOT NULL,
-      created_at TIMESTAMP DEFAULT NOW()
-    );
-
-    CREATE TABLE ledger_accounts (
-      id SERIAL PRIMARY KEY,
-      user_id INTEGER NOT NULL REFERENCES users(id),
-      tenant_id TEXT NOT NULL,
-      account_number TEXT NOT NULL,
-      name TEXT NOT NULL,
-      type TEXT NOT NULL,
-      currency TEXT NOT NULL DEFAULT 'USD',
-      is_control_account BOOLEAN NOT NULL DEFAULT FALSE,
-      status TEXT NOT NULL DEFAULT 'active',
-      created_at TIMESTAMP DEFAULT NOW(),
-      CONSTRAINT uk_ledger_tenant_account UNIQUE (tenant_id, account_number),
-      CONSTRAINT uk_ledger_tenant_account_id UNIQUE (tenant_id, id)
-    );
-
-    CREATE TABLE retention_registry (
-      id SERIAL PRIMARY KEY,
-      user_id INTEGER NOT NULL REFERENCES users(id),
-      tenant_id TEXT NOT NULL,
-      document_id TEXT NOT NULL,
-      title TEXT NOT NULL,
-      document_type TEXT NOT NULL,
-      retention_domain TEXT NOT NULL,
-      policy_code TEXT NOT NULL,
-      effective_date TEXT NOT NULL,
-      scheduled_deletion_date TEXT,
-      legal_hold_override BOOLEAN NOT NULL DEFAULT FALSE,
-      created_at TIMESTAMP DEFAULT NOW(),
-      updated_at TIMESTAMP DEFAULT NOW(),
-      CONSTRAINT uk_tenant_registry_doc UNIQUE (tenant_id, document_id)
-    );
-
-    CREATE TABLE ledger_entries (
-      id SERIAL PRIMARY KEY,
-      user_id INTEGER NOT NULL REFERENCES users(id),
-      tenant_id TEXT NOT NULL,
-      entry_number TEXT NOT NULL,
-      description TEXT NOT NULL,
-      currency TEXT NOT NULL DEFAULT 'USD',
-      status TEXT NOT NULL DEFAULT 'pending_approval',
-      actor_id TEXT NOT NULL,
-      approved_by TEXT,
-      posted_at TIMESTAMP,
-      reversed_by_entry_id INTEGER,
-      reverses_entry_id INTEGER,
-      reversal_reason TEXT,
-      idempotency_key TEXT NOT NULL,
-      payload_hash TEXT NOT NULL,
-      entry_hash TEXT NOT NULL,
-      created_at TIMESTAMP DEFAULT NOW(),
-      CONSTRAINT uk_ledger_tenant_idempotency UNIQUE (tenant_id, idempotency_key),
-      CONSTRAINT uk_ledger_tenant_entry_id UNIQUE (tenant_id, id)
-    );
-
-    CREATE TABLE journal_lines (
-      id SERIAL PRIMARY KEY,
-      journal_id INTEGER NOT NULL,
-      user_id INTEGER NOT NULL REFERENCES users(id),
-      tenant_id TEXT NOT NULL,
-      account_number TEXT NOT NULL,
-      currency TEXT NOT NULL DEFAULT 'USD',
-      debit_minor BIGINT NOT NULL DEFAULT 0,
-      credit_minor BIGINT NOT NULL DEFAULT 0,
-      CONSTRAINT fk_journal_lines_tenant_entry FOREIGN KEY (tenant_id, journal_id)
-        REFERENCES ledger_entries(tenant_id, id) ON DELETE RESTRICT,
-      CONSTRAINT fk_journal_lines_tenant_account FOREIGN KEY (tenant_id, account_number)
-        REFERENCES ledger_accounts(tenant_id, account_number) ON DELETE RESTRICT
-    );
-
-    CREATE TABLE fiduciary_audit_logs (
-      id SERIAL PRIMARY KEY,
-      user_id INTEGER NOT NULL REFERENCES users(id),
-      trust_id TEXT NOT NULL,
-      sequence_number INTEGER NOT NULL,
-      actor_id TEXT NOT NULL,
-      actor_name TEXT NOT NULL,
-      action TEXT NOT NULL,
-      ip_address TEXT NOT NULL,
-      metadata_json TEXT NOT NULL,
-      previous_hash TEXT NOT NULL,
-      current_hash TEXT NOT NULL,
-      created_at TIMESTAMP DEFAULT NOW(),
-      CONSTRAINT uk_audit_trust_seq UNIQUE (trust_id, sequence_number)
-    );
-
-    CREATE OR REPLACE FUNCTION prevent_fiduciary_audit_mutation()
-    RETURNS TRIGGER AS $$
-    BEGIN
-      RAISE EXCEPTION 'fiduciary_audit_logs is append-only; % operations are prohibited.', TG_OP;
-    END;
-    $$ LANGUAGE plpgsql;
-
-    CREATE TRIGGER trg_fiduciary_audit_logs_immutable
-      BEFORE UPDATE OR DELETE ON fiduciary_audit_logs
-      FOR EACH ROW
-      EXECUTE FUNCTION prevent_fiduciary_audit_mutation();
-
-    -- Row-Level Security policies (TEN-05)
-    ALTER TABLE ledger_accounts ENABLE ROW LEVEL SECURITY;
-    ALTER TABLE ledger_accounts FORCE ROW LEVEL SECURITY;
-    CREATE POLICY tenant_isolation_ledger_accounts ON ledger_accounts
-      USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''))
-      WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''));
-
-    ALTER TABLE ledger_entries ENABLE ROW LEVEL SECURITY;
-    ALTER TABLE ledger_entries FORCE ROW LEVEL SECURITY;
-    CREATE POLICY tenant_isolation_ledger_entries ON ledger_entries
-      USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''))
-      WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''));
-
-    ALTER TABLE journal_lines ENABLE ROW LEVEL SECURITY;
-    ALTER TABLE journal_lines FORCE ROW LEVEL SECURITY;
-    CREATE POLICY tenant_isolation_journal_lines ON journal_lines
-      USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''))
-      WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''));
-
-    ALTER TABLE retention_registry ENABLE ROW LEVEL SECURITY;
-    ALTER TABLE retention_registry FORCE ROW LEVEL SECURITY;
-    CREATE POLICY tenant_isolation_retention_registry ON retention_registry
-      USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''))
-      WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), ''));
-  `);
-
-  const pgDb = drizzle(client, { schema }) as unknown as LedgerDb;
-  return { client, pgDb };
-}
+import { createConstrainedTestPg } from './helpers/pgTestHarness.ts';
 
 function makeToken(uid: string, email: string): DecodedIdToken {
   return {
@@ -219,7 +54,7 @@ function makeToken(uid: string, email: string): DecodedIdToken {
 async function withTenantTestServer(
   run: (ctx: { baseUrl: string; client: PGlite; pgDb: LedgerDb }) => Promise<void>
 ) {
-  const { client, pgDb } = await createTenantIsolatedTestPg();
+  const { client, pgDb } = await createConstrainedTestPg();
 
   const tokenMap = new Map<string, DecodedIdToken>([
     ['token-admin-a', makeToken('uid-admin-a', 'admin.a@trust.test')],
@@ -259,36 +94,42 @@ async function withTenantTestServer(
 }
 
 test('TEN-06: Database engine composite foreign keys reject cross-tenant references', async () => {
-  const { client, pgDb } = await createTenantIsolatedTestPg();
+  const { client, pgDb, runScopedSql } = await createConstrainedTestPg();
   try {
     const userRepo = createUserRepository(pgDb);
     const userA = await userRepo.getOrCreateUser('uid-a', 'user.a@test.com');
     const userB = await userRepo.getOrCreateUser('uid-b', 'user.b@test.com');
 
-    // 1. Create accounts for Tenant A and Tenant B
-    await client.query(`
-      INSERT INTO ledger_accounts (user_id, tenant_id, account_number, name, type)
-      VALUES
-        (${userA.id}, 'tenant-alpha', '1010', 'Alpha Cash', 'asset'),
-        (${userB.id}, 'tenant-beta', '1010', 'Beta Cash', 'asset');
-    `);
+    // 1. Create accounts for Tenant A and Tenant B under respective tenant RLS contexts
+    await runScopedSql(
+      'tenant-alpha',
+      `INSERT INTO ledger_accounts (user_id, tenant_id, account_number, name, type)
+       VALUES (${userA.id}, 'tenant-alpha', '1010', 'Alpha Cash', 'asset');`
+    );
+    await runScopedSql(
+      'tenant-beta',
+      `INSERT INTO ledger_accounts (user_id, tenant_id, account_number, name, type)
+       VALUES (${userB.id}, 'tenant-beta', '1010', 'Beta Cash', 'asset');`
+    );
 
     // 2. Create a ledger entry for Tenant A
-    const entryRes = await client.query<{ id: number }>(`
-      INSERT INTO ledger_entries (user_id, tenant_id, entry_number, description, idempotency_key, payload_hash, entry_hash, actor_id)
-      VALUES (${userA.id}, 'tenant-alpha', 'JE-A-1', 'Alpha entry', 'idem-a-1', 'hash1', 'hash2', 'uid-a')
-      RETURNING id;
-    `);
+    const entryRes = await runScopedSql<{ id: number }>(
+      'tenant-alpha',
+      `INSERT INTO ledger_entries (user_id, tenant_id, entry_number, description, idempotency_key, payload_hash, entry_hash, actor_id)
+       VALUES (${userA.id}, 'tenant-alpha', 'JE-A-1', 'Alpha entry', 'idem-a-1', 'hash1', 'hash2', 'uid-a')
+       RETURNING id;`
+    );
     const alphaEntryId = entryRes.rows[0].id;
 
-    // 3. ATTEMPT 1: Insert line with tenant_id = 'tenant-beta' referencing alphaEntryId (tenant-alpha)
+    // 3. ATTEMPT 1: Under tenant-beta RLS context, insert line with tenant_id = 'tenant-beta' referencing alphaEntryId (tenant-alpha)
     // Must be rejected by fk_journal_lines_tenant_entry (SQLSTATE 23503)
     await assert.rejects(
       () =>
-        client.query(`
-          INSERT INTO journal_lines (journal_id, user_id, tenant_id, account_number, debit_minor, credit_minor)
-          VALUES (${alphaEntryId}, ${userB.id}, 'tenant-beta', '1010', 100, 0);
-        `),
+        runScopedSql(
+          'tenant-beta',
+          `INSERT INTO journal_lines (journal_id, user_id, tenant_id, account_number, debit_minor, credit_minor)
+           VALUES (${alphaEntryId}, ${userB.id}, 'tenant-beta', '1010', 100, 0);`
+        ),
       err => {
         const error = err as { code?: string; message?: string };
         return error.code === '23503' || /violates foreign key constraint/i.test(error.message || '');
@@ -297,26 +138,29 @@ test('TEN-06: Database engine composite foreign keys reject cross-tenant referen
     );
 
     // 4. ATTEMPT 2: Create a ledger entry for Tenant B, but attempt to reference Tenant A's account_number
-    const betaEntryRes = await client.query<{ id: number }>(`
-      INSERT INTO ledger_entries (user_id, tenant_id, entry_number, description, idempotency_key, payload_hash, entry_hash, actor_id)
-      VALUES (${userB.id}, 'tenant-beta', 'JE-B-1', 'Beta entry', 'idem-b-1', 'hash3', 'hash4', 'uid-b')
-      RETURNING id;
-    `);
+    const betaEntryRes = await runScopedSql<{ id: number }>(
+      'tenant-beta',
+      `INSERT INTO ledger_entries (user_id, tenant_id, entry_number, description, idempotency_key, payload_hash, entry_hash, actor_id)
+       VALUES (${userB.id}, 'tenant-beta', 'JE-B-1', 'Beta entry', 'idem-b-1', 'hash3', 'hash4', 'uid-b')
+       RETURNING id;`
+    );
     const betaEntryId = betaEntryRes.rows[0].id;
 
     // Create an account only in tenant-alpha
-    await client.query(`
-      INSERT INTO ledger_accounts (user_id, tenant_id, account_number, name, type)
-      VALUES (${userA.id}, 'tenant-alpha', '7777', 'Alpha Only Account', 'liability');
-    `);
+    await runScopedSql(
+      'tenant-alpha',
+      `INSERT INTO ledger_accounts (user_id, tenant_id, account_number, name, type)
+       VALUES (${userA.id}, 'tenant-alpha', '7777', 'Alpha Only Account', 'liability');`
+    );
 
     // Line with tenant-beta referencing '7777' must fail because '7777' does not exist in tenant-beta
     await assert.rejects(
       () =>
-        client.query(`
-          INSERT INTO journal_lines (journal_id, user_id, tenant_id, account_number, debit_minor, credit_minor)
-          VALUES (${betaEntryId}, ${userB.id}, 'tenant-beta', '7777', 0, 100);
-        `),
+        runScopedSql(
+          'tenant-beta',
+          `INSERT INTO journal_lines (journal_id, user_id, tenant_id, account_number, debit_minor, credit_minor)
+           VALUES (${betaEntryId}, ${userB.id}, 'tenant-beta', '7777', 0, 100);`
+        ),
       err => {
         const error = err as { code?: string; message?: string };
         return error.code === '23503' || /violates foreign key constraint/i.test(error.message || '');
@@ -329,29 +173,24 @@ test('TEN-06: Database engine composite foreign keys reject cross-tenant referen
 });
 
 test('TEN-05: Row-Level Security fail-closed behavior and transaction pool context isolation', async () => {
-  const { client, pgDb } = await createTenantIsolatedTestPg();
+  const { client, pgDb, runScopedSql } = await createConstrainedTestPg();
   try {
     const userRepo = createUserRepository(pgDb);
     const userA = await userRepo.getOrCreateUser('uid-a', 'user.a@test.com');
     const userB = await userRepo.getOrCreateUser('uid-b', 'user.b@test.com');
 
-    // Insert accounts using bypass/direct SQL
-    await client.query(`
-      INSERT INTO ledger_accounts (user_id, tenant_id, account_number, name, type)
-      VALUES
-        (${userA.id}, 'tenant-alpha', '1010', 'Alpha Cash', 'asset'),
-        (${userB.id}, 'tenant-beta', '2010', 'Beta Cash', 'asset');
-    `);
+    await runScopedSql(
+      'tenant-alpha',
+      `INSERT INTO ledger_accounts (user_id, tenant_id, account_number, name, type)
+       VALUES (${userA.id}, 'tenant-alpha', '1010', 'Alpha Cash', 'asset');`
+    );
+    await runScopedSql(
+      'tenant-beta',
+      `INSERT INTO ledger_accounts (user_id, tenant_id, account_number, name, type)
+       VALUES (${userB.id}, 'tenant-beta', '2010', 'Beta Cash', 'asset');`
+    );
 
-    // Create and switch to non-superuser application role to evaluate RLS
-    await client.exec(`
-      CREATE ROLE test_app_user;
-      GRANT ALL ON ALL TABLES IN SCHEMA public TO test_app_user;
-      GRANT USAGE ON SCHEMA public TO test_app_user;
-    `);
-    await client.query('SET ROLE test_app_user');
-
-    // 1. Without setting app.current_tenant_id, queries return 0 rows (fail-closed)
+    // 1. Without setting app.current_tenant_id, queries under constrained role return 0 rows (fail-closed)
     const emptyResult = await client.query<{ count: string }>(
       `SELECT COUNT(*)::text as count FROM ledger_accounts;`
     );
@@ -422,7 +261,7 @@ test('TEN-10: Partitioned cache isolation and fine-grained invalidation', () => 
 });
 
 test('TEN-13: Background job worker executes strictly within verified tenant context and audits', async () => {
-  const { client, pgDb } = await createTenantIsolatedTestPg();
+  const { client, pgDb } = await createConstrainedTestPg();
   try {
     const rolesRepo = createRolesRepository(pgDb);
     const auditRepo = createAuditRepository(pgDb);

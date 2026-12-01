@@ -11,6 +11,7 @@ import type { PgDatabase, PgQueryResultHKT } from 'drizzle-orm/pg-core';
 import { db } from './index.ts';
 import * as schema from './schema.ts';
 import { tenantMemberships, users } from './schema.ts';
+import { withTenantContext } from './tenantContext.ts';
 import type { IdentityTx, ServerFiduciaryRole } from './users.ts';
 
 export type MembershipStatus = 'ACTIVE' | 'REVOKED' | 'REMOVED';
@@ -93,28 +94,33 @@ export async function assertActiveTenantMembershipWithExecutor(
 
 export function createTenantMembershipRepository(database: MembershipDb = db) {
   async function getTenantMembership(tenantId: string, userId: number) {
-    return findTenantMembershipWithExecutor(database, tenantId, userId);
+    const safeTenantId = assertValidTenantId(tenantId);
+    return withTenantContext(database, safeTenantId, { readOnly: true }, async tx =>
+      findTenantMembershipWithExecutor(tx, safeTenantId, userId)
+    );
   }
 
   async function listTenantMemberships(tenantId: string) {
     const safeTenantId = assertValidTenantId(tenantId);
-    return database
-      .select({
-        id: tenantMemberships.id,
-        tenantId: tenantMemberships.tenantId,
-        userId: tenantMemberships.userId,
-        uid: users.uid,
-        email: users.email,
-        userStatus: users.status,
-        role: tenantMemberships.role,
-        status: tenantMemberships.status,
-        grantedBy: tenantMemberships.grantedBy,
-        updatedAt: tenantMemberships.updatedAt,
-      })
-      .from(tenantMemberships)
-      .innerJoin(users, eq(tenantMemberships.userId, users.id))
-      .where(eq(tenantMemberships.tenantId, safeTenantId))
-      .orderBy(desc(tenantMemberships.id));
+    return withTenantContext(database, safeTenantId, { readOnly: true }, async tx =>
+      tx
+        .select({
+          id: tenantMemberships.id,
+          tenantId: tenantMemberships.tenantId,
+          userId: tenantMemberships.userId,
+          uid: users.uid,
+          email: users.email,
+          userStatus: users.status,
+          role: tenantMemberships.role,
+          status: tenantMemberships.status,
+          grantedBy: tenantMemberships.grantedBy,
+          updatedAt: tenantMemberships.updatedAt,
+        })
+        .from(tenantMemberships)
+        .innerJoin(users, eq(tenantMemberships.userId, users.id))
+        .where(eq(tenantMemberships.tenantId, safeTenantId))
+        .orderBy(desc(tenantMemberships.id))
+    );
   }
 
   return {

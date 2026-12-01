@@ -23,6 +23,19 @@ if (!password) {
 
 console.log(`Using user: ${user} to connect to database.`);
 
+function resolveDrizzleSsl() {
+  const mode = (process.env.SQL_SSL || '').trim().toLowerCase();
+  if (mode === 'false' || mode === 'disable') return false;
+  if (mode === 'true' || mode === 'require' || mode === 'verify-full') {
+    return { rejectUnauthorized: process.env.SQL_SSL_REJECT_UNAUTHORIZED !== 'false' };
+  }
+  const host = (sqlHost || '').trim();
+  if (host === 'localhost' || host === '127.0.0.1' || host.startsWith('/')) {
+    return false;
+  }
+  return { rejectUnauthorized: true };
+}
+
 export default defineConfig({
   schema: './src/db/schema.ts',
   out: './drizzle',
@@ -33,7 +46,7 @@ export default defineConfig({
     user,
     password,
     database: sqlDbName,
-    ssl: false,
+    ssl: resolveDrizzleSsl(),
   },
   verbose: true,
 });

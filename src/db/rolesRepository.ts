@@ -26,6 +26,7 @@ import {
   TenantAuthorizationError,
 } from './tenantMembershipRepository.ts';
 import { appendAuditRecordWithExecutor } from './auditRepository.ts';
+import { withTenantContext } from './tenantContext.ts';
 
 export type RolesDb = PgDatabase<PgQueryResultHKT, typeof schema>;
 
@@ -88,6 +89,9 @@ export function createRolesRepository(database: RolesDb = db) {
     }
 
     return database.transaction(async tx => {
+      await tx.execute(
+        sql`SELECT set_config('app.current_tenant_id', ${safeTenantId}, true)`
+      );
       const lockKey = `bootstrap:${safeTenantId}`;
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${lockKey}))`);
 
@@ -209,6 +213,9 @@ export function createRolesRepository(database: RolesDb = db) {
     }
 
     return database.transaction(async tx => {
+      await tx.execute(
+        sql`SELECT set_config('app.current_tenant_id', ${safeTenantId}, true)`
+      );
       const actorUser = await upsertUserWithExecutor(tx, params.actorUid, params.actorEmail);
       const actorMembership = await assertActiveTenantMembershipWithExecutor(tx, {
         tenantId: safeTenantId,
@@ -328,6 +335,9 @@ export function createRolesRepository(database: RolesDb = db) {
     }
 
     return database.transaction(async tx => {
+      await tx.execute(
+        sql`SELECT set_config('app.current_tenant_id', ${safeTenantId}, true)`
+      );
       const actorUser = await upsertUserWithExecutor(tx, params.actorUid, params.actorEmail);
       const actorMembership = await assertActiveTenantMembershipWithExecutor(tx, {
         tenantId: safeTenantId,
@@ -387,20 +397,22 @@ export function createRolesRepository(database: RolesDb = db) {
 
   async function listRoleAuditEvents(tenantId: string) {
     const safeTenantId = assertValidTenantId(tenantId);
-    return database
-      .select({
-        id: roleAuditEvents.id,
-        targetUserId: roleAuditEvents.targetUserId,
-        targetTenantId: roleAuditEvents.targetTenantId,
-        actorUserId: roleAuditEvents.actorUserId,
-        previousRole: roleAuditEvents.previousRole,
-        newRole: roleAuditEvents.newRole,
-        reason: roleAuditEvents.reason,
-        createdAt: roleAuditEvents.createdAt,
-      })
-      .from(roleAuditEvents)
-      .where(eq(roleAuditEvents.targetTenantId, safeTenantId))
-      .orderBy(desc(roleAuditEvents.id));
+    return withTenantContext(database, safeTenantId, { readOnly: true }, async tx =>
+      tx
+        .select({
+          id: roleAuditEvents.id,
+          targetUserId: roleAuditEvents.targetUserId,
+          targetTenantId: roleAuditEvents.targetTenantId,
+          actorUserId: roleAuditEvents.actorUserId,
+          previousRole: roleAuditEvents.previousRole,
+          newRole: roleAuditEvents.newRole,
+          reason: roleAuditEvents.reason,
+          createdAt: roleAuditEvents.createdAt,
+        })
+        .from(roleAuditEvents)
+        .where(eq(roleAuditEvents.targetTenantId, safeTenantId))
+        .orderBy(desc(roleAuditEvents.id))
+    );
   }
 
   return {

@@ -12,10 +12,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { PGlite } from '@electric-sql/pglite';
-import { drizzle } from 'drizzle-orm/pglite';
+import type { PGlite } from '@electric-sql/pglite';
 import type { DecodedIdToken } from 'firebase-admin/auth';
-import * as schema from '../src/db/schema.ts';
 import { MAX_SAFE_MONETARY_AMOUNT, toMinorUnits } from '../src/db/schema.ts';
 import { createUserRepository } from '../src/db/users.ts';
 import { createRolesRepository } from '../src/db/rolesRepository.ts';
@@ -27,136 +25,7 @@ import {
 } from '../src/db/ledgerRepository.ts';
 import { LedgerService, LedgerStateError } from '../src/services/ledgerService.ts';
 import { createServerApp } from '../server.ts';
-
-async function createTestPgEnvironment() {
-  const client = new PGlite();
-
-  await client.exec(`
-    CREATE TABLE users (
-      id SERIAL PRIMARY KEY,
-      uid TEXT NOT NULL UNIQUE,
-      email TEXT NOT NULL,
-      role TEXT NOT NULL DEFAULT 'AUDITOR_READONLY',
-      status TEXT NOT NULL DEFAULT 'ACTIVE',
-      created_at TIMESTAMP DEFAULT NOW()
-    );
-
-    CREATE TABLE tenant_memberships (
-      id SERIAL PRIMARY KEY,
-      user_id INTEGER NOT NULL REFERENCES users(id),
-      tenant_id TEXT NOT NULL,
-      role TEXT NOT NULL DEFAULT 'AUDITOR_READONLY',
-      status TEXT NOT NULL DEFAULT 'ACTIVE',
-      granted_by TEXT NOT NULL,
-      created_at TIMESTAMP DEFAULT NOW(),
-      updated_at TIMESTAMP DEFAULT NOW()
-    );
-    CREATE UNIQUE INDEX uk_tenant_membership ON tenant_memberships(tenant_id, user_id);
-
-    CREATE TABLE role_audit_events (
-      id SERIAL PRIMARY KEY,
-      target_user_id INTEGER NOT NULL REFERENCES users(id),
-      target_tenant_id TEXT NOT NULL,
-      actor_user_id INTEGER NOT NULL REFERENCES users(id),
-      previous_role TEXT,
-      new_role TEXT NOT NULL,
-      reason TEXT NOT NULL,
-      created_at TIMESTAMP DEFAULT NOW()
-    );
-
-    CREATE TABLE ledger_accounts (
-      id SERIAL PRIMARY KEY,
-      user_id INTEGER NOT NULL REFERENCES users(id),
-      tenant_id TEXT NOT NULL,
-      account_number TEXT NOT NULL,
-      name TEXT NOT NULL,
-      type TEXT NOT NULL,
-      currency TEXT NOT NULL DEFAULT 'USD',
-      is_control_account BOOLEAN NOT NULL DEFAULT FALSE,
-      status TEXT NOT NULL DEFAULT 'active',
-      created_at TIMESTAMP DEFAULT NOW()
-    );
-    CREATE UNIQUE INDEX uk_ledger_tenant_account ON ledger_accounts(tenant_id, account_number);
-
-    CREATE TABLE retention_registry (
-      id SERIAL PRIMARY KEY,
-      user_id INTEGER NOT NULL REFERENCES users(id),
-      document_id TEXT NOT NULL,
-      title TEXT NOT NULL,
-      document_type TEXT NOT NULL,
-      retention_domain TEXT NOT NULL,
-      policy_code TEXT NOT NULL,
-      effective_date TEXT NOT NULL,
-      scheduled_deletion_date TEXT,
-      legal_hold_override BOOLEAN NOT NULL DEFAULT FALSE,
-      created_at TIMESTAMP DEFAULT NOW(),
-      updated_at TIMESTAMP DEFAULT NOW()
-    );
-
-    CREATE TABLE ledger_entries (
-      id SERIAL PRIMARY KEY,
-      user_id INTEGER NOT NULL REFERENCES users(id),
-      tenant_id TEXT NOT NULL,
-      entry_number TEXT NOT NULL,
-      description TEXT NOT NULL,
-      currency TEXT NOT NULL DEFAULT 'USD',
-      status TEXT NOT NULL DEFAULT 'pending_approval',
-      actor_id TEXT NOT NULL,
-      approved_by TEXT,
-      posted_at TIMESTAMP,
-      reversed_by_entry_id INTEGER,
-      reverses_entry_id INTEGER,
-      reversal_reason TEXT,
-      idempotency_key TEXT NOT NULL,
-      payload_hash TEXT NOT NULL,
-      entry_hash TEXT NOT NULL,
-      created_at TIMESTAMP DEFAULT NOW()
-    );
-    CREATE UNIQUE INDEX uk_ledger_tenant_idempotency ON ledger_entries(tenant_id, idempotency_key);
-
-    CREATE TABLE journal_lines (
-      id SERIAL PRIMARY KEY,
-      journal_id INTEGER NOT NULL REFERENCES ledger_entries(id) ON DELETE RESTRICT,
-      user_id INTEGER NOT NULL REFERENCES users(id),
-      tenant_id TEXT NOT NULL,
-      account_number TEXT NOT NULL,
-      currency TEXT NOT NULL DEFAULT 'USD',
-      debit_minor BIGINT NOT NULL DEFAULT 0,
-      credit_minor BIGINT NOT NULL DEFAULT 0
-    );
-
-    CREATE TABLE fiduciary_audit_logs (
-      id SERIAL PRIMARY KEY,
-      user_id INTEGER NOT NULL REFERENCES users(id),
-      trust_id TEXT NOT NULL,
-      sequence_number INTEGER NOT NULL,
-      actor_id TEXT NOT NULL,
-      actor_name TEXT NOT NULL,
-      action TEXT NOT NULL,
-      ip_address TEXT NOT NULL,
-      metadata_json TEXT NOT NULL,
-      previous_hash TEXT NOT NULL,
-      current_hash TEXT NOT NULL,
-      created_at TIMESTAMP DEFAULT NOW()
-    );
-    CREATE UNIQUE INDEX uk_audit_trust_seq ON fiduciary_audit_logs(trust_id, sequence_number);
-
-    CREATE OR REPLACE FUNCTION prevent_fiduciary_audit_mutation()
-    RETURNS TRIGGER AS $$
-    BEGIN
-      RAISE EXCEPTION 'fiduciary_audit_logs is append-only; % operations are prohibited.', TG_OP;
-    END;
-    $$ LANGUAGE plpgsql;
-
-    CREATE TRIGGER trg_fiduciary_audit_logs_immutable
-      BEFORE UPDATE OR DELETE ON fiduciary_audit_logs
-      FOR EACH ROW
-      EXECUTE FUNCTION prevent_fiduciary_audit_mutation();
-  `);
-
-  const pgDb = drizzle(client, { schema }) as unknown as LedgerDb;
-  return { client, pgDb };
-}
+import { createConstrainedTestPg } from './helpers/pgTestHarness.ts';
 
 function makeToken(uid: string, email: string, extraClaims: Record<string, unknown> = {}): DecodedIdToken {
   return {
@@ -175,10 +44,19 @@ function makeToken(uid: string, email: string, extraClaims: Record<string, unkno
 }
 
 async function withPgTestServer(
-  run: (ctx: { baseUrl: string; client: PGlite; pgDb: LedgerDb }) => Promise<void>,
+  run: (ctx: {
+    baseUrl: string;
+    client: PGlite;
+    pgDb: LedgerDb;
+    withAdminSql: <T>(fn: (client: PGlite) => Promise<T>) => Promise<T>;
+    runScopedSql: <T = Record<string, unknown>>(
+      tenantId: string,
+      sqlText: string
+    ) => Promise<{ rows: T[] }>;
+  }) => Promise<void>,
   options: { adminBootstrapToken?: string } = {}
 ) {
-  const { client, pgDb } = await createTestPgEnvironment();
+  const { client, pgDb, withAdminSql, runScopedSql } = await createConstrainedTestPg();
 
   const tokenMap = new Map<string, DecodedIdToken>([
     ['token-jenn', makeToken('uid-jenn', 'jenngremicinc@gmail.com')],
@@ -209,7 +87,7 @@ async function withPgTestServer(
   const baseUrl = `http://127.0.0.1:${address.port}`;
 
   try {
-    await run({ baseUrl, client, pgDb });
+    await run({ baseUrl, client, pgDb, withAdminSql, runScopedSql });
   } finally {
     await new Promise<void>((resolve, reject) => {
       server.close(err => (err ? reject(err) : resolve()));
@@ -747,7 +625,7 @@ test('P0-04: Precision bounds, frozen account guard, concurrent idempotency & co
 });
 
 test('P0-05: Append-only audit chain preserves concurrent sequence order, blocks DB mutation, and detects tampering', async () => {
-  const { client, pgDb } = await createTestPgEnvironment();
+  const { client, pgDb, withAdminSql, runScopedSql } = await createConstrainedTestPg();
   try {
     const userRepo = createUserRepository(pgDb);
     const auditRepo = createAuditRepository(pgDb);
@@ -779,26 +657,42 @@ test('P0-05: Append-only audit chain preserves concurrent sequence order, blocks
     assert.equal(validCheck.isValid, true);
     assert.equal(validCheck.checkedCount, 8);
 
-    // 2. Database trigger prohibits UPDATE and DELETE on fiduciary_audit_logs
+    // 2. Database trigger prohibits UPDATE and DELETE on fiduciary_audit_logs even inside tenant RLS scope
     await assert.rejects(
-      () => client.exec(`UPDATE fiduciary_audit_logs SET action = 'TAMPERED' WHERE sequence_number = 2;`),
+      () =>
+        runScopedSql(
+          'trust-chain-1',
+          `UPDATE fiduciary_audit_logs SET action = 'TAMPERED' WHERE sequence_number = 2;`
+        ),
       /append-only/
     );
     await assert.rejects(
-      () => client.exec(`DELETE FROM fiduciary_audit_logs WHERE sequence_number = 2;`),
+      () =>
+        runScopedSql(
+          'trust-chain-1',
+          `DELETE FROM fiduciary_audit_logs WHERE sequence_number = 2;`
+        ),
       /append-only/
     );
 
-    // 3. Deliberate payload alteration simulation detects hash corruption at sequence 3
-    await client.exec(`ALTER TABLE fiduciary_audit_logs DISABLE TRIGGER trg_fiduciary_audit_logs_immutable;`);
-    await client.exec(`UPDATE fiduciary_audit_logs SET metadata_json = '{"tampered":true}' WHERE sequence_number = 3;`);
+    // 3. Deliberate payload alteration simulation (privileged break-glass simulation) detects hash corruption at sequence 3
+    await withAdminSql(async adminClient => {
+      await adminClient.exec(
+        `ALTER TABLE fiduciary_audit_logs DISABLE TRIGGER trg_fiduciary_audit_logs_immutable;`
+      );
+      await adminClient.exec(
+        `UPDATE fiduciary_audit_logs SET metadata_json = '{"tampered":true}' WHERE sequence_number = 3;`
+      );
+    });
 
     const tamperResult = await auditRepo.verifyTenantAuditChain('trust-chain-1');
     assert.equal(tamperResult.isValid, false);
     assert.equal(tamperResult.brokenAtSequence, 3);
 
     // 4. Deliberate row deletion detects sequence/chain break
-    await client.exec(`DELETE FROM fiduciary_audit_logs WHERE sequence_number = 2;`);
+    await withAdminSql(async adminClient => {
+      await adminClient.exec(`DELETE FROM fiduciary_audit_logs WHERE sequence_number = 2;`);
+    });
     const deletionResult = await auditRepo.verifyTenantAuditChain('trust-chain-1');
     assert.equal(deletionResult.isValid, false);
     assert.equal(deletionResult.brokenAtSequence, 2);
@@ -808,7 +702,7 @@ test('P0-05: Append-only audit chain preserves concurrent sequence order, blocks
 });
 
 test('P0-A2: Role capability matrix, reversal preservation, atomic transaction rollback, and durable rejection audit survival', async () => {
-  await withPgTestServer(async ({ baseUrl, client, pgDb }) => {
+  await withPgTestServer(async ({ baseUrl, pgDb, withAdminSql, runScopedSql }) => {
     const rolesRepo = createRolesRepository(pgDb);
     const auditRepo = createAuditRepository(pgDb);
 
@@ -992,18 +886,20 @@ test('P0-A2: Role capability matrix, reversal preservation, atomic transaction r
     assert.equal(doubleRev.status, 409);
 
     // 5. Mid-transaction DB failure rolls back ledger_entries AND journal_lines completely
-    await client.exec(`
-      CREATE OR REPLACE FUNCTION fail_journal_lines_insert()
-      RETURNS TRIGGER AS $$
-      BEGIN
-        RAISE EXCEPTION 'Simulated mid-transaction journal_lines failure';
-      END;
-      $$ LANGUAGE plpgsql;
-      CREATE TRIGGER trg_fail_journal_lines
-        BEFORE INSERT ON journal_lines
-        FOR EACH ROW
-        EXECUTE FUNCTION fail_journal_lines_insert();
-    `);
+    await withAdminSql(async adminClient => {
+      await adminClient.exec(`
+        CREATE OR REPLACE FUNCTION fail_journal_lines_insert()
+        RETURNS TRIGGER AS $$
+        BEGIN
+          RAISE EXCEPTION 'Simulated mid-transaction journal_lines failure';
+        END;
+        $$ LANGUAGE plpgsql;
+        CREATE TRIGGER trg_fail_journal_lines
+          BEFORE INSERT ON journal_lines
+          FOR EACH ROW
+          EXECUTE FUNCTION fail_journal_lines_insert();
+      `);
+    });
 
     const failedTxRes = await fetch(`${baseUrl}/api/ledger/entries`, {
       method: 'POST',
@@ -1025,9 +921,12 @@ test('P0-A2: Role capability matrix, reversal preservation, atomic transaction r
     });
     assert.equal(failedTxRes.status, 500);
 
-    await client.exec(`DROP TRIGGER trg_fail_journal_lines ON journal_lines;`);
+    await withAdminSql(async adminClient => {
+      await adminClient.exec(`DROP TRIGGER trg_fail_journal_lines ON journal_lines;`);
+    });
 
-    const rolledBackCount = await client.query<{ cnt: string }>(
+    const rolledBackCount = await runScopedSql<{ cnt: string }>(
+      'tenant-alpha',
       `SELECT COUNT(*)::text AS cnt FROM ledger_entries WHERE entry_number = 'JE-ROLLBACK-1';`
     );
     assert.equal(Number(rolledBackCount.rows[0].cnt), 0, 'Rolled-back header must not persist');

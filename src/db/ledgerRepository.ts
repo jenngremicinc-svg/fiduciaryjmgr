@@ -32,6 +32,10 @@ import {
   appendAuditRecordWithExecutor,
   createAuditRepository,
 } from './auditRepository.ts';
+import {
+  AuditPersistenceError,
+  withTenantContext,
+} from './tenantContext.ts';
 
 export type LedgerDb = PgDatabase<PgQueryResultHKT, typeof schema>;
 
@@ -214,7 +218,7 @@ export function createLedgerRepository(database: LedgerDb = db) {
 
   /**
    * Persists audit evidence for rejected or failed ledger operations in a standalone
-   * transaction so audit history survives financial transaction rollbacks.
+   * tenant-bound transaction and surfaces persistence failures (never silently swallowed).
    */
   async function recordRejectedLedgerAuditSafe(params: {
     userId: number;
@@ -236,27 +240,34 @@ export function createLedgerRepository(database: LedgerDb = db) {
         metadata: params.metadata,
       });
     } catch (auditErr) {
-      console.error('Failed to record rejected ledger audit event:', auditErr);
+      if (auditErr instanceof AuditPersistenceError) {
+        throw auditErr;
+      }
+      throw new AuditPersistenceError('Failed to record rejected ledger audit event.', {
+        cause: auditErr,
+      });
     }
   }
 
   async function listLedgerAccountsInDb(tenantId: string) {
     try {
-      return await database
-        .select({
-          id: ledgerAccounts.id,
-          tenantId: ledgerAccounts.tenantId,
-          accountNumber: ledgerAccounts.accountNumber,
-          name: ledgerAccounts.name,
-          type: ledgerAccounts.type,
-          currency: ledgerAccounts.currency,
-          isControlAccount: ledgerAccounts.isControlAccount,
-          status: ledgerAccounts.status,
-          createdAt: ledgerAccounts.createdAt,
-        })
-        .from(ledgerAccounts)
-        .where(eq(ledgerAccounts.tenantId, tenantId))
-        .orderBy(desc(ledgerAccounts.id));
+      return await withTenantContext(database, tenantId, { readOnly: true }, async tx =>
+        tx
+          .select({
+            id: ledgerAccounts.id,
+            tenantId: ledgerAccounts.tenantId,
+            accountNumber: ledgerAccounts.accountNumber,
+            name: ledgerAccounts.name,
+            type: ledgerAccounts.type,
+            currency: ledgerAccounts.currency,
+            isControlAccount: ledgerAccounts.isControlAccount,
+            status: ledgerAccounts.status,
+            createdAt: ledgerAccounts.createdAt,
+          })
+          .from(ledgerAccounts)
+          .where(eq(ledgerAccounts.tenantId, tenantId))
+          .orderBy(desc(ledgerAccounts.id))
+      );
     } catch (error) {
       console.error('Database ledger accounts query failed:', error);
       throw new Error('Failed to load ledger accounts.', { cause: error });
@@ -452,28 +463,30 @@ export function createLedgerRepository(database: LedgerDb = db) {
 
   async function listTenantLedgerEntries(tenantId: string) {
     try {
-      return await database
-        .select({
-          id: ledgerEntries.id,
-          tenantId: ledgerEntries.tenantId,
-          entryNumber: ledgerEntries.entryNumber,
-          description: ledgerEntries.description,
-          currency: ledgerEntries.currency,
-          status: ledgerEntries.status,
-          actorId: ledgerEntries.actorId,
-          approvedBy: ledgerEntries.approvedBy,
-          postedAt: ledgerEntries.postedAt,
-          reversedByEntryId: ledgerEntries.reversedByEntryId,
-          reversesEntryId: ledgerEntries.reversesEntryId,
-          reversalReason: ledgerEntries.reversalReason,
-          idempotencyKey: ledgerEntries.idempotencyKey,
-          payloadHash: ledgerEntries.payloadHash,
-          entryHash: ledgerEntries.entryHash,
-          createdAt: ledgerEntries.createdAt,
-        })
-        .from(ledgerEntries)
-        .where(eq(ledgerEntries.tenantId, tenantId))
-        .orderBy(desc(ledgerEntries.id));
+      return await withTenantContext(database, tenantId, { readOnly: true }, async tx =>
+        tx
+          .select({
+            id: ledgerEntries.id,
+            tenantId: ledgerEntries.tenantId,
+            entryNumber: ledgerEntries.entryNumber,
+            description: ledgerEntries.description,
+            currency: ledgerEntries.currency,
+            status: ledgerEntries.status,
+            actorId: ledgerEntries.actorId,
+            approvedBy: ledgerEntries.approvedBy,
+            postedAt: ledgerEntries.postedAt,
+            reversedByEntryId: ledgerEntries.reversedByEntryId,
+            reversesEntryId: ledgerEntries.reversesEntryId,
+            reversalReason: ledgerEntries.reversalReason,
+            idempotencyKey: ledgerEntries.idempotencyKey,
+            payloadHash: ledgerEntries.payloadHash,
+            entryHash: ledgerEntries.entryHash,
+            createdAt: ledgerEntries.createdAt,
+          })
+          .from(ledgerEntries)
+          .where(eq(ledgerEntries.tenantId, tenantId))
+          .orderBy(desc(ledgerEntries.id))
+      );
     } catch (error) {
       console.error('Database ledger entries query failed:', error);
       throw new Error('Failed to load ledger entries.', { cause: error });
@@ -481,25 +494,27 @@ export function createLedgerRepository(database: LedgerDb = db) {
   }
 
   async function getLedgerEntryWithLinesInDb(tenantId: string, entryId: number) {
-    const entries = await database
-      .select()
-      .from(ledgerEntries)
-      .where(and(eq(ledgerEntries.id, entryId), eq(ledgerEntries.tenantId, tenantId)))
-      .limit(1);
+    return withTenantContext(database, tenantId, { readOnly: true }, async tx => {
+      const entries = await tx
+        .select()
+        .from(ledgerEntries)
+        .where(and(eq(ledgerEntries.id, entryId), eq(ledgerEntries.tenantId, tenantId)))
+        .limit(1);
 
-    if (entries.length === 0) {
-      throw new LedgerNotFoundError('Journal entry not found.');
-    }
+      if (entries.length === 0) {
+        throw new LedgerNotFoundError('Journal entry not found.');
+      }
 
-    const lines = await database
-      .select()
-      .from(journalLines)
-      .where(and(eq(journalLines.journalId, entryId), eq(journalLines.tenantId, tenantId)));
+      const lines = await tx
+        .select()
+        .from(journalLines)
+        .where(and(eq(journalLines.journalId, entryId), eq(journalLines.tenantId, tenantId)));
 
-    return {
-      entry: entries[0],
-      lines: lines.map(serializeJournalLineForApi),
-    };
+      return {
+        entry: entries[0],
+        lines: lines.map(serializeJournalLineForApi),
+      };
+    });
   }
 
   async function submitLedgerEntryInDb(
@@ -689,16 +704,22 @@ export function createLedgerRepository(database: LedgerDb = db) {
       );
     } catch (error) {
       if (isUniqueConstraintError(error)) {
-        const existing = await database
-          .select()
-          .from(ledgerEntries)
-          .where(
-            and(
-              eq(ledgerEntries.tenantId, tenantId),
-              eq(ledgerEntries.idempotencyKey, cleanKey)
-            )
-          )
-          .limit(1);
+        const existing = await withTenantContext(
+          database,
+          tenantId,
+          { readOnly: true },
+          async tx =>
+            tx
+              .select()
+              .from(ledgerEntries)
+              .where(
+                and(
+                  eq(ledgerEntries.tenantId, tenantId),
+                  eq(ledgerEntries.idempotencyKey, cleanKey)
+                )
+              )
+              .limit(1)
+        );
 
         if (existing.length > 0) {
           if (existing[0].payloadHash !== payloadHash) {
@@ -1102,34 +1123,46 @@ export function createLedgerRepository(database: LedgerDb = db) {
     } catch (error) {
       if (isUniqueConstraintError(error)) {
         if (cleanRevKey) {
-          const existingRev = await database
-            .select()
-            .from(ledgerEntries)
-            .where(
-              and(
-                eq(ledgerEntries.tenantId, tenantId),
-                eq(ledgerEntries.reversesEntryId, entryId)
-              )
-            )
-            .limit(1);
+          const replayMatch = await withTenantContext(
+            database,
+            tenantId,
+            { readOnly: true },
+            async tx => {
+              const existingRev = await tx
+                .select()
+                .from(ledgerEntries)
+                .where(
+                  and(
+                    eq(ledgerEntries.tenantId, tenantId),
+                    eq(ledgerEntries.reversesEntryId, entryId)
+                  )
+                )
+                .limit(1);
 
-          if (
-            existingRev.length > 0 &&
-            existingRev[0].idempotencyKey === `rev::${entryId}::${cleanRevKey}` &&
-            existingRev[0].payloadHash === reversalPayloadHash
-          ) {
-            const origRows = await database
-              .select()
-              .from(ledgerEntries)
-              .where(and(eq(ledgerEntries.id, entryId), eq(ledgerEntries.tenantId, tenantId)))
-              .limit(1);
-            if (origRows.length > 0) {
-              return {
-                originalEntry: origRows[0],
-                reversingEntry: existingRev[0],
-                idempotentReplay: true,
-              };
+              if (
+                existingRev.length > 0 &&
+                existingRev[0].idempotencyKey === `rev::${entryId}::${cleanRevKey}` &&
+                existingRev[0].payloadHash === reversalPayloadHash
+              ) {
+                const origRows = await tx
+                  .select()
+                  .from(ledgerEntries)
+                  .where(and(eq(ledgerEntries.id, entryId), eq(ledgerEntries.tenantId, tenantId)))
+                  .limit(1);
+                if (origRows.length > 0) {
+                  return {
+                    originalEntry: origRows[0],
+                    reversingEntry: existingRev[0],
+                    idempotentReplay: true,
+                  };
+                }
+              }
+              return null;
             }
+          );
+
+          if (replayMatch) {
+            return replayMatch;
           }
         }
         throw new LedgerConflictError('Journal entry has already been reversed.');
@@ -1160,30 +1193,32 @@ export function createLedgerRepository(database: LedgerDb = db) {
 
   async function exportTenantLedger(tenantId: string) {
     try {
-      const entries = await database
-        .select()
-        .from(ledgerEntries)
-        .where(eq(ledgerEntries.tenantId, tenantId))
-        .orderBy(desc(ledgerEntries.id));
+      return await withTenantContext(database, tenantId, { readOnly: true }, async tx => {
+        const entries = await tx
+          .select()
+          .from(ledgerEntries)
+          .where(eq(ledgerEntries.tenantId, tenantId))
+          .orderBy(desc(ledgerEntries.id));
 
-      const lines = await database
-        .select()
-        .from(journalLines)
-        .where(eq(journalLines.tenantId, tenantId))
-        .orderBy(journalLines.id);
+        const lines = await tx
+          .select()
+          .from(journalLines)
+          .where(eq(journalLines.tenantId, tenantId))
+          .orderBy(journalLines.id);
 
-      return {
-        tenantId,
-        exportedAt: new Date().toISOString(),
-        entryCount: entries.length,
-        lineCount: lines.length,
-        entries: entries.map(e => ({
-          ...e,
-          lines: lines
-            .filter(l => l.journalId === e.id)
-            .map(serializeJournalLineForApi),
-        })),
-      };
+        return {
+          tenantId,
+          exportedAt: new Date().toISOString(),
+          entryCount: entries.length,
+          lineCount: lines.length,
+          entries: entries.map(e => ({
+            ...e,
+            lines: lines
+              .filter(l => l.journalId === e.id)
+              .map(serializeJournalLineForApi),
+          })),
+        };
+      });
     } catch (error) {
       console.error('Failed to export tenant ledger:', error);
       throw new Error('Failed to export tenant ledger data.', { cause: error });
